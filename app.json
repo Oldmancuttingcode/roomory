@@ -1,0 +1,29 @@
+{
+  "expo": {
+    "name": "ROOMORY",
+    "slug": "roomory",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "platforms": [
+      "ios",
+      "android"
+    ],
+    "ios": {
+      "bundleIdentifier": "com.roomory.inspection"
+    },
+    "android": {
+      "package": "com.roomory.inspection"
+    },
+    "plugins": [
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "룸모리의 개인 점검 기록에 기존 사진을 추가합니다.",
+          "cameraPermission": "룸모리의 시설 점검 사진을 촬영합니다.",
+          "microphonePermission": false
+        }
+      ]
+    ]
+  }
+}
