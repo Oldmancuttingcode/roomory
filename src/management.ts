@@ -1,7 +1,10 @@
 import { cloud } from './cloud';
 import { photoFile } from './storage';
-import type { FacilityId } from './records';
+import type { BuiltInFacilityId } from './records';
+import type { User } from '@supabase/supabase-js';
 
+export const accountRoleLabels = { owner: '임대인', tenant: '임차인' } as const;
+export type AccountRole = keyof typeof accountRoleLabels;
 export const unitStatuses = { normal: '정상', attention: '확인 필요', maintenance: '관리 중' } as const;
 export const repairStatuses = { received: '접수', in_progress: '처리 중', done: '조치 완료', confirmed: '임차인 확인' } as const;
 export type UnitStatus = keyof typeof unitStatuses;
@@ -11,9 +14,11 @@ export type Unit = { id: string; building_id: string; label: string; tenant_id: 
 export type UnitManagement = { unit_id: string; status: UnitStatus; note: string; updated_at: string };
 export type Notice = { id: string; building_id: string; title: string; body: string; created_at: string };
 export type Repair = {
-  id: string; unit_id: string; tenant_id: string; facility_id: FacilityId; description: string;
+  id: string; unit_id: string; tenant_id: string; facility_id: BuiltInFacilityId; description: string;
   photos: string[]; status: RepairStatus; visit_at: string | null; action_note: string; created_at: string;
 };
+
+const repairColumns = 'id,unit_id,tenant_id,facility_id,description,photos,status,visit_at,action_note,created_at';
 
 function client() {
   if (!cloud) throw new Error('Supabase 연결을 확인해 주세요.');
@@ -26,6 +31,21 @@ function check(error: { message: string; code?: string } | null, message: string
   throw new Error(message);
 }
 
+// This preference only selects the management screen. Database policies use ownership and tenancy.
+export function getAccountRole(user: User | null): AccountRole | undefined {
+  const role = user?.user_metadata?.roomory_role;
+  return role === 'owner' || role === 'tenant' ? role : undefined;
+}
+
+export async function saveAccountRole(userId: string, role: AccountRole) {
+  const db = client();
+  const { data: current, error: readError } = await db.auth.getUser();
+  if (readError || current.user?.id !== userId) throw new Error('룸모리 계정으로 다시 로그인해 주세요.');
+  if (getAccountRole(current.user)) return;
+  const { error } = await db.auth.updateUser({ data: { roomory_role: role } });
+  check(error, '계정 유형을 저장하지 못했어요. 다시 시도해 주세요.');
+}
+
 export async function loadManagement() {
   const db = client();
   const [me, buildings, units, management, notices, repairs] = await Promise.all([
@@ -34,12 +54,13 @@ export async function loadManagement() {
     db.from('roomory_units').select('id,building_id,label,tenant_id').order('label'),
     db.from('roomory_unit_management').select('unit_id,status,note,updated_at'),
     db.from('roomory_notices').select('id,building_id,title,body,created_at').order('created_at', { ascending: false }),
-    db.from('roomory_repairs').select('id,unit_id,tenant_id,facility_id,description,photos,status,visit_at,action_note,created_at').order('created_at', { ascending: false }),
+    db.from('roomory_repairs').select(repairColumns).order('created_at', { ascending: false }),
   ]);
   if (me.error || !me.data.user) throw new Error('룸모리 계정으로 다시 로그인해 주세요.');
   check(buildings.error ?? units.error ?? management.error ?? notices.error ?? repairs.error, '공동 관리 정보를 불러오지 못했어요. 연결을 확인하고 새로고침해 주세요.');
   return {
     userId: me.data.user.id,
+    accountRole: getAccountRole(me.data.user),
     buildings: (buildings.data ?? []) as Building[], units: (units.data ?? []) as Unit[],
     management: (management.data ?? []) as UnitManagement[], notices: (notices.data ?? []) as Notice[],
     repairs: (repairs.data ?? []) as Repair[],
@@ -48,9 +69,48 @@ export async function loadManagement() {
 
 export type ManagementData = Awaited<ReturnType<typeof loadManagement>>;
 
+export async function loadOwnerHistoryDirectory(ownerId: string) {
+  const { data, error } = await client().from('roomory_buildings')
+    .select('id,name,units:roomory_units(id,building_id,label,tenant_id)')
+    .eq('owner_id', ownerId).order('name').order('id');
+  check(error, '건물과 호실 목록을 불러오지 못했어요.');
+  return (data ?? []).map((building) => ({
+    ...building,
+    units: building.units.sort((first, second) => first.label.localeCompare(second.label, 'ko-KR', { numeric: true })),
+  }));
+}
+
+export type OwnerHistoryDirectory = Awaited<ReturnType<typeof loadOwnerHistoryDirectory>>;
+export type RepairHistoryCursor = Pick<Repair, 'created_at' | 'id'>;
+
+export async function loadUnitRepairHistory(unitId: string, after?: RepairHistoryCursor) {
+  const pageSize = 20;
+  let query = client().from('roomory_repairs').select(repairColumns).eq('unit_id', unitId)
+    .order('created_at', { ascending: false }).order('id', { ascending: false }).limit(pageSize + 1);
+  if (after) {
+    query = query.or(`created_at.lt.${after.created_at},and(created_at.eq.${after.created_at},id.lt.${after.id})`);
+  }
+  const { data, error } = await query;
+  check(error, '호실의 수리 이력을 불러오지 못했어요.');
+  const repairs = (data ?? []).slice(0, pageSize) as Repair[];
+  const last = repairs[repairs.length - 1];
+  const next = data && data.length > pageSize ? { created_at: last.created_at, id: last.id } : undefined;
+  return { repairs, next };
+}
+
+export function previousManagementRoles(data: ManagementData): AccountRole[] {
+  const roles: AccountRole[] = [];
+  if (data.units.some((unit) => unit.tenant_id === data.userId) ||
+    data.repairs.some((repair) => repair.tenant_id === data.userId)) roles.push('tenant');
+  if (data.buildings.some((building) => building.owner_id === data.userId)) roles.push('owner');
+  return roles;
+}
+
 export async function addBuilding(name: string) {
-  const { error } = await client().from('roomory_buildings').insert({ name });
+  const { data, error } = await client().from('roomory_buildings').insert({ name }).select('id').single();
   check(error, '건물을 등록하지 못했어요.');
+  if (typeof data?.id !== 'string') throw new Error('등록한 건물을 확인하지 못했어요.');
+  return data.id;
 }
 
 export async function addUnit(buildingId: string, label: string) {
@@ -120,7 +180,7 @@ export function requestId() {
 }
 
 export async function sendRepair(input: {
-  id: string; unit: Unit; facilityId: FacilityId; description: string; photoNames: string[];
+  id: string; unit: Unit; facilityId: BuiltInFacilityId; description: string; photoNames: string[];
 }) {
   const db = client();
   const { data, error } = await db.auth.getUser();

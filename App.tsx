@@ -12,16 +12,20 @@ import { SymbolView } from 'expo-symbols';
 import type { SymbolViewProps } from 'expo-symbols';
 import type { User } from '@supabase/supabase-js';
 import {
-  createDraft, facilities, recordTypes, standardTypes, timeline, validateDraft,
+  builtInFacilityIds, createDraft, facilities, facilityCatalog, isCustomFacilityId, recordTypes, standardTypes, timeline, validateDraft,
 } from './src/records';
-import type { Draft, DraftPhoto, FacilityId, Inspection } from './src/records';
-import { guestDiaryCount, loadDiary, moveGuestDiary, photoFile, saveDiary } from './src/storage';
+import type { BuiltInFacilityId, CustomFacility, Draft, DraftPhoto, Facility, FacilityId, Inspection } from './src/records';
+import { addFacility, deleteDiary, deleteFacility, guestDiaryCounts, loadDiary, moveGuestDiary, photoFile, saveDiary, updateDiary } from './src/storage';
+import type { Diary } from './src/storage';
 import { cloud, restoreDiary, uploadDiary } from './src/cloud';
+import type { SocialProvider } from './src/cloud';
+import { signInWithSocialProvider } from './src/social-auth';
 import {
-  acceptInvite, addBuilding, addUnit, changeRepair, createInvite, endTenancy, loadManagement, publishNotice,
-  repairStatuses, requestId, saveUnit, sendRepair, unitStatuses, viewRepairPhoto,
+  acceptInvite, accountRoleLabels, addBuilding, addUnit, changeRepair, createInvite, endTenancy, getAccountRole,
+  loadManagement, loadOwnerHistoryDirectory, loadUnitRepairHistory, previousManagementRoles, publishNotice, repairStatuses,
+  requestId, saveAccountRole, saveUnit, sendRepair, unitStatuses, viewRepairPhoto,
 } from './src/management';
-import type { ManagementData, Notice, Repair, Unit, UnitStatus } from './src/management';
+import type { AccountRole, ManagementData, Notice, OwnerHistoryDirectory, Repair, RepairHistoryCursor, Unit, UnitStatus } from './src/management';
 
 const palette = {
   canvas: '#F2F5F2', paper: '#FFFFFF', pearl: '#F8FAF8',
@@ -30,13 +34,12 @@ const palette = {
   dark: '#193E31', warning: '#A13127',
 };
 
-const facilityIds: FacilityId[] = ['basin', 'window'];
-
-type TabScreen = { name: 'home' | 'archive' | 'management'; facilityId?: FacilityId };
+type TabScreen = { name: 'home' | 'archive' | 'management'; facilityId?: FacilityId; personalArchive?: boolean };
 type Screen = TabScreen
   | { name: 'cloud'; from: TabScreen }
+  | { name: 'facility'; from: TabScreen }
   | { name: 'detail'; id: string; facilityId: FacilityId }
-  | { name: 'editor'; facilityId: FacilityId; issueId?: string; from?: TabScreen };
+  | { name: 'editor'; facilityId: FacilityId; issueId?: string; recordId?: string; from?: TabScreen };
 
 const icons = {
   home: { ios: 'house', android: 'home' },
@@ -46,8 +49,17 @@ const icons = {
   add: { ios: 'plus', android: 'add' },
   back: { ios: 'chevron.left', android: 'chevron_left' },
   next: { ios: 'chevron.right', android: 'chevron_right' },
+  expand: { ios: 'chevron.down', android: 'expand_more' },
+  collapse: { ios: 'chevron.up', android: 'expand_less' },
   basin: { ios: 'drop', android: 'water_drop' },
   window: { ios: 'window.vertical.closed', android: 'window' },
+  kitchen_sink: { ios: 'spigot', android: 'countertops' },
+  toilet: { ios: 'toilet', android: 'wc' },
+  shower: { ios: 'shower', android: 'shower' },
+  entrance_door: { ios: 'door.left.hand.closed', android: 'door_front' },
+  wall_ceiling: { ios: 'square.split.2x1', android: 'wallpaper' },
+  floor: { ios: 'square.grid.3x3', android: 'grid_on' },
+  facility: { ios: 'square.grid.2x2', android: 'widgets' },
   refresh: { ios: 'arrow.clockwise', android: 'refresh' },
 } satisfies Record<string, SymbolViewProps['name']>;
 
@@ -101,6 +113,28 @@ function Button({
   );
 }
 
+const socialButtons = [
+  { provider: 'google', title: 'Google로 계속하기', icon: require('./assets/google-sign-in.png') },
+  { provider: 'kakao', title: '카카오 로그인', icon: require('./assets/kakao-sign-in.png') },
+] as const;
+
+function SocialAuthButtons({ disabled, onSelect }: {
+  disabled: boolean; onSelect: (provider: SocialProvider) => void;
+}) {
+  return (
+    <View style={[styles.guide, styles.socialButtons]}>
+      {socialButtons.map(({ provider, title, icon }) => (
+        <Control key={provider} disabled={disabled} accessibilityState={{ disabled }}
+          accessibilityLabel={title} onPress={() => onSelect(provider)}
+          style={[styles.socialButton, provider === 'kakao' && styles.kakaoButton]}>
+          <Image source={icon} accessible={false} style={styles.socialIcon} resizeMode="contain" />
+          <Text style={[styles.socialLabel, provider === 'kakao' && styles.kakaoLabel]}>{title}</Text>
+        </Control>
+      ))}
+    </View>
+  );
+}
+
 function Chip({ title, selected, onPress, disabled = false }: {
   title: string; selected: boolean; onPress: () => void; disabled?: boolean;
 }) {
@@ -109,6 +143,23 @@ function Chip({ title, selected, onPress, disabled = false }: {
       onPress={onPress} style={[styles.chip, selected && styles.chipActive]}>
       <Text style={[styles.chipText, selected && styles.chipTextActive]}>{title}</Text>
     </Control>
+  );
+}
+
+const accountRoles: AccountRole[] = ['owner', 'tenant'];
+
+function AccountRolePicker({ value, disabled, onSelect }: {
+  value?: AccountRole; disabled: boolean; onSelect: (role: AccountRole) => void;
+}) {
+  return (
+    <View accessibilityRole="radiogroup" accessibilityLabel="계정 유형" style={styles.segmentGroup}>
+      {accountRoles.map((role) => (
+        <Control key={role} accessibilityRole="radio" accessibilityState={{ checked: value === role, disabled }}
+          disabled={disabled} onPress={() => onSelect(role)} style={[styles.segment, value === role && styles.segmentSelected]}>
+          <Text style={[styles.segmentLabel, value === role && styles.tabLabelSelected]}>{accountRoleLabels[role]}</Text>
+        </Control>
+      ))}
+    </View>
   );
 }
 
@@ -195,22 +246,29 @@ function photosFromAssets(assets: ImagePicker.ImagePickerAsset[]): DraftPhoto[] 
 }
 
 function RecordEditor({
-  initialFacility, issueId, ownerId, records, onCancel, onSave,
+  initialFacility, issueId, savedRecord, ownerId, records, catalog, facilityIds, onCancel, onSave,
 }: {
-  initialFacility: FacilityId; issueId?: string; ownerId: string | null; records: Inspection[];
+  initialFacility: FacilityId; issueId?: string; savedRecord?: Inspection; ownerId: string | null; records: Inspection[];
+  catalog: Record<FacilityId, Facility>; facilityIds: FacilityId[];
   onCancel: () => void; onSave: (record: Inspection) => void;
 }) {
-  const [draft, setDraft] = useState(() => createDraft(initialFacility, issueId));
+  const [draft, setDraft] = useState<Draft>(() => savedRecord ? {
+    facilityId: savedRecord.facilityId, type: savedRecord.type, issueId: savedRecord.issueId,
+    date: savedRecord.date, note: savedRecord.note, unchecked: savedRecord.unchecked,
+    photos: savedRecord.photoNames.map((savedName) => ({ savedName, uri: photoFile(ownerId, savedName).uri })),
+  } : createDraft(initialFacility, issueId));
+  const [dirty, setDirty] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
   const [error, setError] = useState<string>();
   const lock = useRef(false);
   const pickerLock = useRef(false);
-  const facility = facilities[draft.facilityId];
+  const facility = catalog[draft.facilityId];
 
   function update(patch: Partial<Draft>) {
     setError(undefined);
+    setDirty(true);
     setDraft((current) => ({ ...current, ...patch }));
   }
 
@@ -220,15 +278,15 @@ function RecordEditor({
       setReviewing(false);
       return;
     }
-    if (draft.photos.length || draft.note.trim() || draft.unchecked.length) {
-      Alert.alert('작성을 취소할까요?', '작성 중인 기록은 저장되지 않아요.', [
-        { text: '계속 작성', style: 'cancel' },
-        { text: '작성 취소', style: 'destructive', onPress: onCancel },
+    if (dirty) {
+      Alert.alert(savedRecord ? '수정을 취소할까요?' : '작성을 취소할까요?', '지금 입력한 내용은 저장되지 않아요.', [
+        { text: '계속하기', style: 'cancel' },
+        { text: '취소하고 나가기', style: 'destructive', onPress: onCancel },
       ]);
       return;
     }
     onCancel();
-  }, [draft.note, draft.photos.length, draft.unchecked.length, onCancel, reviewing]);
+  }, [dirty, onCancel, reviewing, savedRecord]);
 
   useEffect(() => {
     const listener = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -256,6 +314,7 @@ function RecordEditor({
         : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsMultipleSelection: true, quality: 1 });
       if (!result.canceled) {
         const additions = photosFromAssets(result.assets);
+        setDirty(true);
         setDraft((current) => ({ ...current, photos: [...current.photos, ...additions] }));
       }
     } catch {
@@ -268,7 +327,7 @@ function RecordEditor({
 
   function checkDraft() {
     if (lock.current || pickerLock.current) return;
-    const problem = validateDraft(draft, records);
+    const problem = validateDraft(draft, records, !!savedRecord);
     setError(problem);
     if (!problem) setReviewing(true);
   }
@@ -279,11 +338,12 @@ function RecordEditor({
     setBusy(true);
     setError(undefined);
     try {
-      const entry = await saveDiary(ownerId, draft);
+      const entry = savedRecord ? await updateDiary(ownerId, savedRecord, draft) : await saveDiary(ownerId, draft);
       setBusy(false);
       onSave(entry);
-    } catch {
-      setError('저장하지 못했어요. 작성한 내용과 사진은 이 화면에 남아 있어요.');
+    } catch (saveError) {
+      setError(saveError instanceof Error && saveError.message === '기록이 변경됐어요. 시설 이력에서 다시 열어 주세요.'
+        ? saveError.message : '저장하지 못했어요. 입력한 내용과 사진은 이 화면에 남아 있어요.');
       setBusy(false);
     } finally {
       lock.current = false;
@@ -292,9 +352,9 @@ function RecordEditor({
 
   return (
     <>
-      <TopBack onPress={goBack} label={reviewing ? '작성으로' : '뒤로'} />
+      <TopBack onPress={goBack} label={reviewing ? (savedRecord ? '수정으로' : '작성으로') : '뒤로'} />
       <FormScrollView key={reviewing ? 'review' : 'edit'}>
-        <PageHeading title={reviewing ? '기록 검토' : issueId ? '조치 기록 추가' : '새 기록'} />
+        <PageHeading title={reviewing ? '기록 검토' : savedRecord ? '점검 기록 수정' : issueId ? '조치 기록 추가' : '새 기록'} />
         {reviewing ? (
           <View style={styles.panel}>
             <Text style={styles.label}>{facility.space} · {facility.name}</Text>
@@ -305,11 +365,16 @@ function RecordEditor({
           </View>
         ) : (
           <>
-            <View style={styles.panel}>
+            {savedRecord ? (
+              <View style={styles.panel}>
+                <Text style={styles.label}>{facility.space} · {facility.name}</Text>
+                <Text style={styles.title}>{recordTypes[draft.type]}</Text>
+              </View>
+            ) : <View style={styles.panel}>
               <Text style={styles.title}>공간과 시설</Text>
               <View style={styles.wrap}>
                 {(issueId ? [draft.facilityId] : facilityIds).map((id) => (
-                  <Chip key={id} title={facilities[id].space + ' · ' + facilities[id].name}
+                  <Chip key={id} title={catalog[id].space + ' · ' + catalog[id].name}
                     selected={id === draft.facilityId}
                     onPress={() => {
                       if (!issueId && id !== draft.facilityId) {
@@ -332,7 +397,7 @@ function RecordEditor({
                   </View>
                 </>
               )}
-            </View>
+            </View>}
             <View style={styles.panel}>
               <Text style={styles.title}>촬영 안내</Text>
               <Text style={styles.muted}>접근하기 어렵거나 사진으로 확인하지 못한 부위는 미확인으로 표시하세요.</Text>
@@ -380,8 +445,63 @@ function RecordEditor({
           ))}
         </View>
         {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
-        <Button title={reviewing ? (busy ? '저장 중…' : '개인 기록 저장') : '기록 검토'}
+        <Button title={reviewing ? (busy ? '저장 중…' : savedRecord ? '수정 내용 저장' : '개인 기록 저장') : '기록 검토'}
           disabled={busy || picking} onPress={reviewing ? () => void save() : checkDraft} />
+      </FormScrollView>
+    </>
+  );
+}
+
+function FacilityEditor({ ownerId, onBack, onSave }: {
+  ownerId: string | null; onBack: () => void; onSave: (facility: CustomFacility) => void;
+}) {
+  const [space, setSpace] = useState('');
+  const [name, setName] = useState('');
+  const [error, setError] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
+  const goBack = () => { if (!lock.current) onBack(); };
+
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      goBack();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [onBack]);
+
+  async function save() {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setError(undefined);
+    Keyboard.dismiss();
+    try {
+      onSave(await addFacility(ownerId, space, name));
+    } catch (error) {
+      setError(error instanceof Error ? error.message : '시설을 추가하지 못했어요. 다시 시도해 주세요.');
+    } finally {
+      setBusy(false);
+      lock.current = false;
+    }
+  }
+
+  return (
+    <>
+      <TopBack label="뒤로" onPress={goBack} />
+      <FormScrollView>
+        <PageHeading title="시설 추가" large />
+        <View style={styles.panel}>
+          <Text style={styles.label}>공간 이름</Text>
+          <Field accessibilityLabel="공간 이름" placeholder="예: 주방" value={space}
+            onChangeText={setSpace} maxLength={40} editable={!busy} />
+          <Text style={styles.label}>시설 이름</Text>
+          <Field accessibilityLabel="시설 이름" placeholder="예: 싱크대" value={name}
+            onChangeText={setName} maxLength={40} editable={!busy} />
+          {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
+          <Button title={busy ? '저장 중…' : '시설 저장'} disabled={busy || !space.trim() || !name.trim()}
+            onPress={() => void save()} />
+        </View>
       </FormScrollView>
     </>
   );
@@ -445,12 +565,12 @@ function TabBar({ selected, onTab, onHeight }: {
   );
 }
 
-function RecordRow({ item, onPress }: { item: Inspection; onPress: () => void }) {
+function RecordRow({ item, facility, onPress }: { item: Inspection; facility: Facility; onPress: () => void }) {
   return (
     <Control onPress={onPress} style={styles.recordRow}>
-      <View style={[styles.recordDot, { backgroundColor: facilities[item.facilityId].tint }]} />
+      <View style={[styles.recordDot, { backgroundColor: facility.tint }]} />
       <View style={styles.rowText}>
-        <Text style={styles.label}>{facilities[item.facilityId].name} · {recordTypes[item.type]}</Text>
+        <Text style={styles.label}>{facility.name} · {recordTypes[item.type]}</Text>
         <Text style={styles.muted}>{item.date} · 사진 {item.photoNames.length}장</Text>
       </View>
       <Icon name="next" size={14} color={palette.muted} />
@@ -458,24 +578,31 @@ function RecordRow({ item, onPress }: { item: Inspection; onPress: () => void })
   );
 }
 
-function CloudScreen({ account, records, onRecords, onBack, backLabel, management = false, tabClearance }: {
-  account: User | null; onRecords: (records: Inspection[]) => void;
-  records: Inspection[]; onBack: () => void; backLabel?: string; management?: boolean; tabClearance?: number;
+function CloudScreen({ account, diary, onDiary, onBack, backLabel, management = false, tabClearance }: {
+  account: User | null; diary: Diary; onDiary: (diary: Diary) => void;
+  onBack: () => void; backLabel?: string; management?: boolean; tabClearance?: number;
 }) {
+  const { records, customFacilities } = diary;
   const client = cloud;
+  const [authMode, setAuthMode] = useState<'login' | 'signup' | 'confirmation'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [signupRole, setSignupRole] = useState<AccountRole>();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
-  const [guestCount, setGuestCount] = useState(0);
+  const [guestCounts, setGuestCounts] = useState({ records: 0, facilities: 0 });
   const lock = useRef(false);
   const ownerId = account?.id;
+  const signingUp = authMode === 'signup';
+  const accountRole = getAccountRole(account);
+  const emailAddress = email.trim();
 
   useEffect(() => {
     if (!ownerId || management) return;
     let live = true;
-    void guestDiaryCount(ownerId).then((count) => {
-      if (live) setGuestCount(count);
+    void guestDiaryCounts(ownerId).then((counts) => {
+      if (live) setGuestCounts(counts);
     }).catch(() => {
       if (live) setMessage('이 기기의 로그인 전 기록을 확인하지 못했어요.');
     });
@@ -505,43 +632,107 @@ function CloudScreen({ account, records, onRecords, onBack, backLabel, managemen
     }
   }
 
+  function changeAuthMode(nextMode: typeof authMode) {
+    setAuthMode(nextMode);
+    setPassword('');
+    setConfirmPassword('');
+    setSignupRole(undefined);
+    setMessage('');
+  }
+
+  function submitCredentials() {
+    if (!client) return;
+    Keyboard.dismiss();
+    void run(async () => {
+      if (!signingUp) {
+        const { error } = await client.auth.signInWithPassword({ email: emailAddress, password });
+        if (error?.code === 'email_not_confirmed') {
+          changeAuthMode('confirmation');
+          return;
+        }
+        if (error?.code === 'invalid_credentials') throw new Error('이메일과 비밀번호를 확인해 주세요.');
+        if (error) throw new Error('로그인하지 못했어요. 잠시 후 다시 시도해 주세요.');
+        setPassword('');
+        return;
+      }
+
+      if (!signupRole) throw new Error('임대인 또는 임차인을 선택해 주세요.');
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailAddress)) throw new Error('이메일 주소를 확인해 주세요.');
+      if (password.length < 8) throw new Error('비밀번호를 8자 이상 입력해 주세요.');
+      if (password !== confirmPassword) throw new Error('비밀번호와 비밀번호 확인이 일치하지 않아요.');
+
+      const { data, error } = await client.auth.signUp({
+        email: emailAddress, password, options: { data: { roomory_role: signupRole } },
+      });
+      if (error?.code === 'weak_password') throw new Error('더 강한 비밀번호를 입력해 주세요.');
+      if (error?.code === 'over_email_send_rate_limit' || error?.code === 'over_request_rate_limit') {
+        throw new Error('요청이 너무 많아요. 잠시 후 다시 시도해 주세요.');
+      }
+      if (error) throw new Error('가입을 완료하지 못했어요. 이미 계정이 있다면 로그인해 주세요.');
+      changeAuthMode(data.session ? 'login' : 'confirmation');
+    });
+  }
+
+  function submitSocialCredentials(provider: SocialProvider) {
+    const chosenRole = signingUp ? signupRole : undefined;
+    Keyboard.dismiss();
+    void run(async () => {
+      const user = await signInWithSocialProvider(provider);
+      if (!user || !chosenRole || getAccountRole(user)) return;
+      const prior = await loadManagement();
+      if (prior.userId === user.id && !prior.accountRole && !previousManagementRoles(prior).length) {
+        await saveAccountRole(user.id, chosenRole);
+      }
+    });
+  }
+
   return (
     <>
       {backLabel && <TopBack label={backLabel} onPress={() => { if (!lock.current) onBack(); }} />}
       <FormScrollView tabClearance={tabClearance}>
-        <PageHeading title={management ? '공동 관리' : '계정'} large />
+        {(!management || !account) && <PageHeading title={management ? '공동 관리' : '계정'} large />}
         {(!management || !account) && <View style={styles.panel}>
           {!client ? (
             <Text style={styles.body}>Supabase 연결 설정이 필요해요. README의 DB 연결 단계를 확인해 주세요.</Text>
           ) : account ? (
             <>
               <Text style={styles.label}>{account.email ?? '룸모리 계정'}</Text>
+              {accountRole && <Text style={styles.muted}>{accountRoleLabels[accountRole]} 계정</Text>}
               <View style={styles.guide}>
                 <Text accessibilityRole="header" style={styles.title}>개인 기록 백업 및 복원</Text>
-                <Text style={styles.body}>이 계정에 저장된 기기 기록 {records.length}건과 사진을 백업할 수 있어요.</Text>
+                <Text style={styles.body}>직접 추가한 시설 {customFacilities.filter((facility) => !facility.deleted).length}개와 점검 기록 {records.length}건, 첨부 사진을 백업할 수 있어요.</Text>
               </View>
-              <Button title="기록과 사진 백업" disabled={busy || !records.length}
+              <Button title="기록과 사진 백업" disabled={busy}
                 onPress={() => void run(async () => {
-                  const counts = await uploadDiary(account.id, records);
-                  setMessage('기록 ' + counts.recordCount + '건과 사진 ' + counts.photoCount + '장을 백업했어요.');
+                  const counts = await uploadDiary(account.id);
+                  const messages = [];
+                  if (counts.facilityCount) messages.push('시설 ' + counts.facilityCount + '개를 백업했어요.');
+                  if (counts.deletedFacilityCount) messages.push('시설 삭제 ' + counts.deletedFacilityCount + '개를 백업에 반영했어요.');
+                  if (counts.recordCount || counts.photoCount) messages.push('기록 ' + counts.recordCount + '건과 사진 ' + counts.photoCount + '장을 백업했어요.');
+                  if (counts.deletedCount) messages.push('기록 삭제 ' + counts.deletedCount + '건을 백업에 반영했어요.');
+                  if (counts.skippedCount) messages.push('서버에 있는 최신 기록 또는 삭제 상태 ' + counts.skippedCount + '건을 유지했어요.');
+                  setMessage(messages.join(' ') || '백업할 기록이 없어요.');
                 })} />
               <Button title="백업에서 복원" secondary disabled={busy}
                 onPress={() => void run(async () => {
                   const restored = await restoreDiary(account.id);
-                  onRecords(restored.records);
-                  setMessage(restored.backupCount
-                    ? '백업 기록 ' + restored.backupCount + '건과 첨부 사진을 확인해 시설 이력에 반영했어요.'
-                    : '이 계정에 백업된 기록이 없어요.');
+                  onDiary(restored.diary);
+                  const messages = [];
+                  if (restored.backupCount || restored.facilityCount) {
+                    messages.push('백업한 시설 ' + restored.facilityCount + '개와 기록 ' + restored.backupCount + '건을 확인해 기기에 반영했어요.');
+                  }
+                  if (restored.deletedFacilityCount) messages.push('백업에 있는 시설 삭제도 반영했어요.');
+                  setMessage(messages.join(' ') || '백업을 확인했어요. 복원할 기록이 없어요.');
                 })} />
-              {guestCount > 0 && <Button title={'로그인 전 기록 옮기기 (' + guestCount + '건)'} secondary disabled={busy}
-                onPress={() => Alert.alert('이 계정으로 기록을 옮길까요?',
-                  '로그인 없이 저장한 이 기기의 기록과 사진을 ' + (account.email ?? '현재 계정') +
+              {(guestCounts.records > 0 || guestCounts.facilities > 0) && <Button title="로그인 전 시설·기록 옮기기" secondary disabled={busy}
+                onPress={() => Alert.alert('이 계정으로 시설과 기록을 옮길까요?',
+                  '시설 ' + guestCounts.facilities + '개와 기록 ' + guestCounts.records + '건을 ' + (account.email ?? '현재 계정') +
                   '(으)로 옮겨요. 옮기면 이 계정으로 로그인해 볼 수 있어요.', [
                     { text: '취소', style: 'cancel' },
                     { text: '옮기기', onPress: () => void run(async () => {
-                      onRecords(await moveGuestDiary(account.id));
-                      setGuestCount(0);
-                      setMessage('기기 기록을 이 계정으로 옮겼어요. 새 기기에서도 보려면 백업해 주세요.');
+                      onDiary(await moveGuestDiary(account.id));
+                      setGuestCounts({ records: 0, facilities: 0 });
+                      setMessage('기기 시설과 기록을 이 계정으로 옮겼어요. 새 기기에서도 보려면 백업해 주세요.');
                     }) },
                   ])} />}
               <Button title="로그아웃" secondary disabled={busy} onPress={() => void run(async () => {
@@ -549,26 +740,45 @@ function CloudScreen({ account, records, onRecords, onBack, backLabel, managemen
                 if (error) throw new Error('로그아웃하지 못했어요. 다시 시도해 주세요.');
               })} />
             </>
+          ) : authMode === 'confirmation' ? (
+            <>
+              <Text accessibilityRole="header" style={styles.title}>이메일 인증</Text>
+              <Text style={styles.body}>가입에 사용한 주소는 {emailAddress}예요. 받은 메일의 인증 링크를 누른 뒤 이 앱에서 로그인해 주세요.</Text>
+              <Button title="로그인으로 돌아가기" disabled={busy} onPress={() => changeAuthMode('login')} />
+              <Button title={busy ? '요청 중…' : '인증 메일 다시 보내기'} secondary disabled={busy}
+                onPress={() => void run(async () => {
+                  const { error } = await client.auth.resend({ type: 'signup', email: emailAddress });
+                  if (error) throw new Error('인증 메일을 다시 요청하지 못했어요. 잠시 후 다시 시도해 주세요.');
+                  setMessage('인증 메일을 다시 요청했어요. 받은편지함과 스팸함을 확인해 주세요.');
+                })} />
+            </>
           ) : (
             <>
-              <Text style={styles.title}>룸모리 계정 로그인</Text>
+              <Text accessibilityRole="header" style={styles.title}>{signingUp ? '룸모리 회원가입' : '룸모리 계정 로그인'}</Text>
+              {signingUp && <>
+                <Text style={styles.label}>계정 유형</Text>
+                <AccountRolePicker value={signupRole} disabled={busy} onSelect={setSignupRole} />
+              </>}
               <Field accessibilityLabel="이메일" value={email} onChangeText={setEmail}
-                placeholder="이메일" autoCapitalize="none"
+                placeholder="이메일" autoCapitalize="none" autoComplete="email"
                 autoCorrect={false} keyboardType="email-address" editable={!busy} />
               <Field accessibilityLabel="비밀번호" value={password} onChangeText={setPassword}
-                placeholder="비밀번호" secureTextEntry editable={!busy} />
-              <Button title={busy ? '로그인 중…' : '로그인'} disabled={busy || !email.trim() || !password}
-                onPress={() => void run(async () => {
-                  const { error } = await client.auth.signInWithPassword({ email: email.trim(), password });
-                  if (error) throw new Error('로그인하지 못했어요. Supabase에서 만든 계정과 비밀번호를 확인해 주세요.');
-                  setPassword('');
-                })} />
+                placeholder={signingUp ? '비밀번호 (8자 이상)' : '비밀번호'}
+                autoComplete={signingUp ? 'new-password' : 'current-password'} secureTextEntry editable={!busy} />
+              {signingUp && <Field accessibilityLabel="비밀번호 확인" value={confirmPassword}
+                onChangeText={setConfirmPassword} placeholder="비밀번호 확인"
+                autoComplete="new-password" secureTextEntry editable={!busy} />}
+              <Button title={signingUp ? (busy ? '가입 요청 중…' : '회원가입') : (busy ? '로그인 중…' : '로그인')}
+                disabled={busy || !emailAddress || !password || (signingUp && (!confirmPassword || !signupRole))} onPress={submitCredentials} />
+              <Button title={signingUp ? '로그인으로 돌아가기' : '회원가입'} secondary disabled={busy}
+                onPress={() => changeAuthMode(signingUp ? 'login' : 'signup')} />
+              <SocialAuthButtons disabled={busy || (signingUp && !signupRole)} onSelect={submitSocialCredentials} />
             </>
           )}
           {busy && <ActivityIndicator color={palette.green} />}
           {!!message && <Text accessibilityRole="alert" style={styles.body}>{message}</Text>}
         </View>}
-        {management && account && <ManagementHub records={records} />}
+        {management && account && <ManagementHub account={account} records={records} />}
       </FormScrollView>
     </>
   );
@@ -603,15 +813,19 @@ function activeRepair(repair: Repair) {
   return repair.status === 'received' || repair.status === 'in_progress';
 }
 
-function ManagementHub({ records }: { records: Inspection[] }) {
-  const [selectedRole, setRole] = useState<'tenant' | 'owner'>();
+function ManagementHub({ account, records }: { account: User; records: Inspection[] }) {
+  const [legacyRole, setLegacyRole] = useState<AccountRole>();
+  const [choosingLegacyRole, setChoosingLegacyRole] = useState(false);
+  const [roleChoice, setRoleChoice] = useState<AccountRole>();
   const [data, setData] = useState<ManagementData>();
   const [busy, setBusy] = useState(true);
   const [result, setResult] = useState<ManagementResult>();
   const lock = useRef(false);
-  const hasUnit = data?.units.some((item) => item.tenant_id === data.userId);
-  const ownsBuilding = data?.buildings.some((item) => item.owner_id === data.userId);
-  const role = selectedRole ?? (!hasUnit && ownsBuilding ? 'owner' : 'tenant');
+  const assignedRole = data?.accountRole ?? getAccountRole(account);
+  const priorRoles = data ? previousManagementRoles(data) : [];
+  const canChooseLegacyRole = !assignedRole && priorRoles.length > 1;
+  const role = assignedRole ?? (legacyRole && priorRoles.includes(legacyRole) ? legacyRole : priorRoles[0]);
+  const choosingRole = !!data && (!role || (canChooseLegacyRole && choosingLegacyRole));
 
   useEffect(() => {
     let live = true;
@@ -652,22 +866,43 @@ function ManagementHub({ records }: { records: Inspection[] }) {
     })();
   };
 
+  function continueWithRole() {
+    if (!roleChoice || busy) return;
+    if (canChooseLegacyRole) {
+      setLegacyRole(roleChoice);
+      setChoosingLegacyRole(false);
+      return;
+    }
+    run(() => saveAccountRole(account.id, roleChoice), '계정 유형을 저장했어요.');
+  }
+
   return (
     <>
-      <View style={styles.managementToolbar}>
-        <View accessibilityRole="tablist" style={[styles.segmentGroup, styles.toolbarSegments]}>
-          <Segment title="임차인" selected={role === 'tenant'} disabled={busy} onPress={() => setRole('tenant')} />
-          <Segment title="임대인" selected={role === 'owner'} disabled={busy} onPress={() => setRole('owner')} />
-        </View>
+      <View style={styles.sectionHeadingRow}>
+        <View style={styles.rowText}><PageHeading title={role && !choosingRole ? accountRoleLabels[role] + ' 관리' : '공동 관리'} large /></View>
         <Control accessibilityLabel="새로고침" disabled={busy} onPress={() => run()} style={styles.refreshButton}>
           <Icon name="refresh" size={20} />
         </Control>
       </View>
       {busy && <ActivityIndicator color={palette.green} />}
       <ManagementMessage result={result} />
-      {data && (role === 'owner'
-        ? <OwnerManagement data={data} busy={busy} run={run} />
-        : <TenantManagement data={data} records={records} busy={busy} run={run} />)}
+      {choosingRole ? (
+        <View style={styles.panel}>
+          <Text accessibilityRole="header" style={styles.title}>{canChooseLegacyRole ? '관리 화면 선택' : '계정 유형 선택'}</Text>
+          <AccountRolePicker value={roleChoice} disabled={busy} onSelect={setRoleChoice} />
+          <Button title={canChooseLegacyRole ? '화면 열기' : '계속'} disabled={busy || !roleChoice} onPress={continueWithRole} />
+          {canChooseLegacyRole && <Button title="취소" secondary disabled={busy} onPress={() => setChoosingLegacyRole(false)} />}
+        </View>
+      ) : data && role && (
+        <>
+          {canChooseLegacyRole && <Button title="관리 화면 선택" secondary disabled={busy} onPress={() => {
+            setRoleChoice(role);
+            setChoosingLegacyRole(true);
+          }} />}
+          {role === 'owner' ? <OwnerManagement data={data} busy={busy} run={run} />
+            : <TenantManagement data={data} records={records} busy={busy} run={run} />}
+        </>
+      )}
     </>
   );
 }
@@ -691,26 +926,41 @@ function NoticeList({ notices }: { notices: Notice[] }) {
 function OwnerManagement({ data, busy, run }: { data: ManagementData } & ManagementActions) {
   const [buildingName, setBuildingName] = useState('');
   const [buildingId, setBuildingId] = useState('');
+  const [addingBuilding, setAddingBuilding] = useState(false);
   const buildings = data.buildings.filter((building) => building.owner_id === data.userId);
   const building = buildings.find((item) => item.id === buildingId) ?? buildings[0];
+
+  function closeRegistration() {
+    Keyboard.dismiss();
+    setBuildingName('');
+    setAddingBuilding(false);
+  }
+
   return (
     <>
+      {building && <View style={styles.sectionHeadingRow}>
+        <View style={styles.rowText}><PageHeading title={building.name} /></View>
+        {!addingBuilding && <Button title="건물 추가" secondary disabled={busy} onPress={() => setAddingBuilding(true)} />}
+      </View>}
+      {(!building || addingBuilding) && <View style={styles.panel}>
+        <Text accessibilityRole="header" style={styles.title}>{building ? '새 건물 등록' : '건물 등록'}</Text>
+        <Field accessibilityLabel="건물 이름" placeholder="건물 이름" value={buildingName} onChangeText={setBuildingName} maxLength={80} editable={!busy} />
+        <View style={styles.wrap}>
+          <Button title="건물 등록" disabled={busy || !buildingName.trim()} onPress={() => run(async () => {
+            Keyboard.dismiss();
+            setBuildingId(await addBuilding(buildingName.trim()));
+            closeRegistration();
+          }, '건물을 등록했어요.')} />
+          {building && <Button title="취소" secondary disabled={busy} onPress={closeRegistration} />}
+        </View>
+      </View>}
       {building && <>
-        <PageHeading title={building.name} />
         {buildings.length > 1 && <View style={styles.wrap}>
           {buildings.map((item) => <Chip key={item.id} title={item.name}
             selected={building.id === item.id} disabled={busy} onPress={() => setBuildingId(item.id)} />)}
         </View>}
         <OwnerBuilding key={building.id} buildingId={building.id} data={data} busy={busy} run={run} />
       </>}
-      <View style={styles.panel}>
-        <Text accessibilityRole="header" style={styles.title}>새 건물</Text>
-        <Field accessibilityLabel="건물 이름" placeholder="건물 이름" value={buildingName} onChangeText={setBuildingName} maxLength={80} editable={!busy} />
-        <Button title="건물 등록" secondary disabled={busy || !buildingName.trim()} onPress={() => run(async () => {
-          await addBuilding(buildingName.trim());
-          setBuildingName('');
-        }, '건물을 등록했어요.')} />
-      </View>
     </>
   );
 }
@@ -776,9 +1026,11 @@ function OwnerUnit({ unit, data, busy, run }: { unit: Unit; data: ManagementData
   const [result, setResult] = useState<ManagementResult>();
   const [code, setCode] = useState('');
   const [tenancyResult, setTenancyResult] = useState<ManagementResult>();
+  const [repairResult, setRepairResult] = useState<ManagementResult>();
   const tenantId = unit.tenant_id;
   const repairs = data.repairs.filter((repair) => repair.unit_id === unit.id);
   const pending = repairs.filter(activeRepair);
+  const completed = repairs.filter((repair) => !activeRepair(repair));
   useEffect(() => {
     setStatus(entry?.status ?? 'normal');
     setNote(entry?.note ?? '');
@@ -786,7 +1038,6 @@ function OwnerUnit({ unit, data, busy, run }: { unit: Unit; data: ManagementData
   useEffect(() => {
     if (tenantId) setCode('');
   }, [tenantId]);
-  // Keep cards in one keyed list so status changes preserve their feedback and open photo.
   return [
     <View key="unit-summary" style={styles.unitSummary}>
       <View style={styles.unitSummaryIcon}><Icon name="management" size={24} /></View>
@@ -797,7 +1048,10 @@ function OwnerUnit({ unit, data, busy, run }: { unit: Unit; data: ManagementData
       <Text style={styles.statusBadge}>{unitStatuses[entry?.status ?? 'normal']}</Text>
     </View>,
     pending.length > 0 && <PageHeading key="pending-heading" title={'진행 중인 수리 ' + pending.length + '건'} />,
-    ...pending.map((repair) => <RepairCard key={repair.id} repair={repair} owner busy={busy} run={run} />),
+    ...pending.map((repair) => (
+      <RepairCard key={repair.id} repair={repair} owner busy={busy} run={run} transitionFeedback={setRepairResult} />
+    )),
+    <ManagementMessage key="repair-result" result={repairResult} />,
     <View key="unit-form" style={styles.panel}>
       <Text accessibilityRole="header" style={styles.title}>호실 관리 정보</Text>
       {!unit.tenant_id && <Button title="임차인 초대 코드 만들기" secondary disabled={busy} onPress={() => run(async () => {
@@ -834,70 +1088,86 @@ function OwnerUnit({ unit, data, busy, run }: { unit: Unit; data: ManagementData
       )} />
       <ManagementMessage result={result} />
     </View>,
-    repairs.length > pending.length && <PageHeading key="completed-heading" title="완료된 수리 요청" />,
-    ...repairs.filter((repair) => !activeRepair(repair)).map((repair) => (
-      <RepairCard key={repair.id} repair={repair} owner busy={busy} run={run} />
-    )),
+    <RepairHistoryGroup key="completed" title="완료된 수리 요청" repairs={completed} />,
   ];
 }
 
 function TenantManagement({ data, records, busy, run }: { data: ManagementData; records: Inspection[] } & ManagementActions) {
+  const [view, setView] = useState<'repairs' | 'notices'>('repairs');
   const [invite, setInvite] = useState('');
   const [inviteResult, setInviteResult] = useState<ManagementResult>();
+  const [repairResult, setRepairResult] = useState<{ unitId: string; result: ManagementResult }>();
   const [unitId, setUnitId] = useState('');
   const units = data.units.filter((unit) => unit.tenant_id === data.userId);
   const unit = units.find((item) => item.id === unitId) ?? units[0];
   const building = data.buildings.find((item) => item.id === unit?.building_id);
   const repairs = data.repairs.filter((repair) => repair.unit_id === unit?.id && repair.tenant_id === data.userId);
-  const current = [...repairs.filter((repair) => repair.status === 'done'), ...repairs.filter(activeRepair)];
-  const confirmed = repairs.filter((repair) => repair.status === 'confirmed');
+  const current = repairs.filter(activeRepair);
+  const completed = [...repairs.filter((repair) => repair.status === 'done'), ...repairs.filter((repair) => repair.status === 'confirmed')];
   const connectedUnits = new Set(units.map(({ id }) => id));
   const past = data.repairs.filter((repair) => repair.tenant_id === data.userId && !connectedUnits.has(repair.unit_id));
-  return [
-    ...(unit && building ? [
-      units.length > 1 && <View key="unit-picker" style={styles.wrap}>
+  const showRepairs = view === 'repairs';
+  return (
+    <>
+      {units.length > 1 && <View style={styles.wrap}>
         {units.map((item) => <Chip key={item.id}
           title={(data.buildings.find((candidate) => candidate.id === item.building_id)?.name ?? '') + ' ' + item.label}
           selected={unit?.id === item.id} disabled={busy} onPress={() => setUnitId(item.id)} />)}
-      </View>,
-      <View key="unit-summary" style={styles.unitSummary}>
+      </View>}
+      {unit && <View style={styles.unitSummary}>
         <View style={styles.unitSummaryIcon}><Icon name="home" size={24} /></View>
         <View style={styles.rowText}>
-          <Text style={styles.muted}>{building.name} · 내 호실</Text>
+          <Text style={styles.muted}>{building ? building.name + ' · 내 호실' : '내 호실'}</Text>
           <Text accessibilityRole="header" style={styles.unitName}>{unit.label}</Text>
         </View>
         <Text style={styles.statusBadge}>연결됨</Text>
-      </View>,
-      current.length > 0 && <PageHeading key="requests-heading" title="나의 수리 요청" />,
-      ...current.map((repair) => <RepairCard key={repair.id} repair={repair} busy={busy} run={run} />),
-      <NoticeList key="notices" notices={data.notices.filter((notice) => notice.building_id === building.id)} />,
-      <RepairForm key={'new-request-' + unit.id} unit={unit} records={records} busy={busy} run={run} />,
-    ] : []),
-    <View key="invite" style={styles.panel}>
-      <Text accessibilityRole="header" style={styles.title}>{unit ? '다른 호실 연결' : '내 호실 연결'}</Text>
-      {!unit && <Text style={styles.muted}>임대인에게 받은 초대 코드를 입력해 주세요.</Text>}
-      <Field accessibilityLabel="호실 초대 코드" placeholder="호실 초대 코드 또는 초대 메시지" value={invite}
-        onChangeText={(value) => { setInvite(value); setInviteResult(undefined); }}
-        multiline style={styles.inviteInput} autoCapitalize="none" autoCorrect={false} editable={!busy} />
-      <Button title="호실 연결" secondary disabled={busy} onPress={() => {
-        Keyboard.dismiss();
-        setInviteResult(undefined);
-        run(async () => {
-          setUnitId(await acceptInvite(invite));
-          setInvite('');
-        }, '호실에 연결했어요.', setInviteResult);
-      }} />
-      <ManagementMessage result={inviteResult} />
-    </View>,
-    confirmed.length > 0 && <PageHeading key="confirmed-heading" title="확인한 수리 요청" />,
-    ...confirmed.map((repair) => <RepairCard key={repair.id} repair={repair} busy={busy} run={run} />),
-    past.length > 0 && <PageHeading key="past-heading" title="이전 호실 수리 이력" />,
-    ...past.map((repair) => <RepairCard key={repair.id} repair={repair} readOnly busy={busy} run={run} />),
-  ];
+      </View>}
+      <View style={styles.segmentGroup}>
+        <Segment title="수리 요청" selected={showRepairs} disabled={false} onPress={() => setView('repairs')} />
+        <Segment title="건물 공지" selected={!showRepairs} disabled={false} onPress={() => {
+          Keyboard.dismiss();
+          setView('notices');
+        }} />
+      </View>
+      <View style={[styles.sectionStack, !showRepairs && styles.hidden]} accessibilityElementsHidden={!showRepairs}
+        importantForAccessibility={showRepairs ? 'auto' : 'no-hide-descendants'}>
+        {current.length > 0 && <PageHeading title="나의 수리 요청" />}
+        {current.map((repair) => <RepairCard key={repair.id} repair={repair} busy={busy} run={run} />)}
+        {unit && (
+          <>
+            <ManagementMessage result={repairResult?.unitId === unit.id ? repairResult.result : undefined} />
+            <RepairHistoryGroup key={unit.id} title="완료된 수리 요청" repairs={completed} busy={busy} run={run}
+              transitionFeedback={(result) => setRepairResult({ unitId: unit.id, result })} />
+          </>
+        )}
+        {unit && <RepairForm key={unit.id} unit={unit} records={records} busy={busy} run={run} />}
+        <RepairHistoryGroup title="이전 호실 수리 이력" repairs={past} />
+      </View>
+      {!showRepairs && (building
+        ? <NoticeList notices={data.notices.filter((notice) => notice.building_id === building.id)} />
+        : <View style={styles.panel}><Text style={styles.muted}>호실을 연결하면 건물 공지를 볼 수 있어요.</Text></View>)}
+      <View style={styles.panel}>
+        <Text accessibilityRole="header" style={styles.title}>{unit ? '다른 호실 연결' : '내 호실 연결'}</Text>
+        {!unit && <Text style={styles.muted}>임대인에게 받은 초대 코드를 입력해 주세요.</Text>}
+        <Field accessibilityLabel="호실 초대 코드" placeholder="호실 초대 코드 또는 초대 메시지" value={invite}
+          onChangeText={(value) => { setInvite(value); setInviteResult(undefined); }}
+          multiline style={styles.inviteInput} autoCapitalize="none" autoCorrect={false} editable={!busy} />
+        <Button title="호실 연결" secondary disabled={busy} onPress={() => {
+          Keyboard.dismiss();
+          setInviteResult(undefined);
+          run(async () => {
+            setUnitId(await acceptInvite(invite));
+            setInvite('');
+          }, '호실에 연결했어요.', setInviteResult);
+        }} />
+        <ManagementMessage result={inviteResult} />
+      </View>
+    </>
+  );
 }
 
 function RepairForm({ unit, records, busy, run }: { unit: Unit; records: Inspection[] } & ManagementActions) {
-  const [facilityId, setFacilityId] = useState<FacilityId>('basin');
+  const [facilityId, setFacilityId] = useState<BuiltInFacilityId>('basin');
   const [description, setDescription] = useState('');
   const [recordId, setRecordId] = useState('');
   const [photos, setPhotos] = useState<string[]>([]);
@@ -910,7 +1180,7 @@ function RepairForm({ unit, records, busy, run }: { unit: Unit; records: Inspect
     <View style={styles.panel}>
       <Text accessibilityRole="header" style={styles.title}>새 수리 요청</Text>
       <View style={styles.wrap}>
-        {facilityIds.map((id) => <Chip key={id} title={facilities[id].name} selected={facilityId === id} disabled={busy} onPress={() => {
+        {builtInFacilityIds.map((id) => <Chip key={id} title={facilities[id].name} selected={facilityId === id} disabled={busy} onPress={() => {
           setFacilityId(id); setRecordId(''); setPhotos([]);
         }} />)}
       </View>
@@ -969,9 +1239,9 @@ function localVisit(value: string | null) {
     + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
 }
 
-function RepairCard({ repair, owner = false, readOnly = false, busy, run }: {
-  repair: Repair; owner?: boolean; readOnly?: boolean;
-} & ManagementActions) {
+function RepairCard({ repair, owner = false, readOnly = false, busy = false, run, transitionFeedback }: {
+  repair: Repair; owner?: boolean; readOnly?: boolean; transitionFeedback?: ManagementFeedback;
+} & Partial<ManagementActions>) {
   const [visit, setVisit] = useState(localVisit(repair.visit_at));
   const [note, setNote] = useState(repair.action_note);
   const [result, setResult] = useState<ManagementResult>();
@@ -982,7 +1252,13 @@ function RepairCard({ repair, owner = false, readOnly = false, busy, run }: {
     setVisit(localVisit(repair.visit_at));
     setNote(repair.action_note);
   }, [repair.visit_at, repair.action_note]);
-  const canAct = owner && activeRepair(repair);
+  const ownerAction = owner && !readOnly && activeRepair(repair) && run;
+
+  function reportTransition(next: ManagementResult) {
+    setResult(next.failed || !transitionFeedback ? next : undefined);
+    transitionFeedback?.(next.failed ? { message: '', failed: false } : next);
+  }
+
   return (
     <View style={styles.panel}>
       <View style={styles.repairTitleRow}>
@@ -991,8 +1267,8 @@ function RepairCard({ repair, owner = false, readOnly = false, busy, run }: {
       </View>
       <Text style={styles.muted}>{new Date(repair.created_at).toLocaleDateString('ko-KR')}</Text>
       <Text style={styles.body}>{repair.description}</Text>
-      {!canAct && !!repair.visit_at && <Text style={styles.label}>방문 일정 {localVisit(repair.visit_at)}</Text>}
-      {!canAct && !!repair.action_note && <Text style={styles.body}>조치 내용 · {repair.action_note}</Text>}
+      {!ownerAction && !!repair.visit_at && <Text style={styles.label}>방문 일정 {localVisit(repair.visit_at)}</Text>}
+      {!ownerAction && !!repair.action_note && <Text style={styles.body}>조치 내용 · {repair.action_note}</Text>}
       {!!repair.photos.length && <View style={styles.wrap}>
         {repair.photos.map((path, index) => <Button key={path} title={'공유 사진 ' + (index + 1)} secondary disabled={loadingPhoto}
           onPress={() => {
@@ -1004,30 +1280,209 @@ function RepairCard({ repair, owner = false, readOnly = false, busy, run }: {
       </View>}
       {!!photoError && <Text accessibilityRole="alert" style={styles.error}>{photoError}</Text>}
       {shownPhoto && <Photo key={shownPhoto} uri={shownPhoto} description="수리 요청 공유 사진" />}
-      {canAct && <>
+      {ownerAction && <>
         <Field accessibilityLabel="수리 방문 일정" placeholder="방문 일정 YYYY-MM-DD HH:mm" value={visit} onChangeText={setVisit}
           autoCapitalize="none" maxLength={16} editable={!busy} />
         <Field accessibilityLabel="수리 조치 내용" placeholder="조치 내용" value={note} onChangeText={setNote}
           multiline style={styles.multiline} maxLength={1600} editable={!busy} />
         <View style={styles.wrap}>
-          <Button title="처리 중으로 저장" secondary disabled={busy} onPress={() => run(
+          <Button title="처리 중으로 저장" secondary disabled={busy} onPress={() => ownerAction(
             () => changeRepair(repair.id, 'in_progress', parseVisit(visit), note.trim()), '수리 계획을 저장했어요.', setResult,
           )} />
-          <Button title="조치 완료" disabled={busy || !note.trim()} onPress={() => run(
-            () => changeRepair(repair.id, 'done', parseVisit(visit), note.trim()), '조치 완료로 등록했어요.', setResult,
+          <Button title="조치 완료" disabled={busy || !note.trim()} onPress={() => ownerAction(
+            () => changeRepair(repair.id, 'done', parseVisit(visit), note.trim()), '조치 완료로 등록했어요.', reportTransition,
           )} />
         </View>
       </>}
-      {!owner && !readOnly && repair.status === 'done' && <View style={styles.wrap}>
+      {!owner && !readOnly && run && repair.status === 'done' && <View style={styles.wrap}>
         <Button title="수리 결과 확인" disabled={busy} onPress={() => run(
-          () => changeRepair(repair.id, 'confirmed'), '수리 결과를 확인했어요.', setResult,
+          () => changeRepair(repair.id, 'confirmed'), '수리 결과를 확인했어요.', reportTransition,
         )} />
         <Button title="미해결 · 다시 요청" secondary disabled={busy} onPress={() => run(
-          () => changeRepair(repair.id, 'received'), '다시 접수했어요.', setResult,
+          () => changeRepair(repair.id, 'received'), '다시 접수했어요.', reportTransition,
         )} />
       </View>}
       <ManagementMessage result={result} />
     </View>
+  );
+}
+
+function RepairHistoryGroup({ title, repairs, busy = false, run, transitionFeedback }: {
+  title: string; repairs: Repair[]; transitionFeedback?: ManagementFeedback;
+} & Partial<ManagementActions>) {
+  const [expanded, setExpanded] = useState(false);
+  const [page, setPage] = useState(0);
+  if (!repairs.length) return null;
+
+  const pageSize = 3;
+  const totalPages = Math.ceil(repairs.length / pageSize);
+  const currentPage = Math.min(page, totalPages - 1);
+  const first = currentPage * pageSize;
+  const waiting = run ? repairs.filter((repair) => repair.status === 'done').length : 0;
+
+  return (
+    <View style={styles.sectionStack}>
+      <Control accessibilityLabel={title + ' ' + repairs.length + '건' + (waiting ? ', 확인 대기 ' + waiting + '건' : '')}
+        accessibilityState={{ expanded, disabled: busy }} disabled={busy} style={[styles.panel, styles.historyToggle]}
+        onPress={() => {
+          setExpanded(!expanded);
+          setPage(0);
+        }}>
+        <View style={styles.rowText}>
+          <Text style={styles.title}>{title} {repairs.length}건</Text>
+          {waiting > 0 && <Text style={styles.muted}>확인 대기 {waiting}건</Text>}
+        </View>
+        <Icon name={expanded ? 'collapse' : 'expand'} size={18} />
+      </Control>
+      {expanded && (
+        <>
+          {totalPages > 1 && (
+            <View style={styles.sectionHeadingRow}>
+              <Button title="이전" secondary disabled={busy || currentPage === 0} onPress={() => setPage(currentPage - 1)} />
+              <Text style={styles.muted} accessibilityLiveRegion="polite">{currentPage + 1} / {totalPages} 페이지</Text>
+              <Button title="다음" secondary disabled={busy || currentPage >= totalPages - 1} onPress={() => setPage(currentPage + 1)} />
+            </View>
+          )}
+          {repairs.slice(first, first + pageSize).map((repair) => (
+            <RepairCard key={repair.id} repair={repair} readOnly={!run} busy={busy} run={run}
+              transitionFeedback={transitionFeedback} />
+          ))}
+        </>
+      )}
+    </View>
+  );
+}
+
+function UnitRepairHistory({ unitId }: { unitId: string }) {
+  const [request, setRequest] = useState<{ after?: RepairHistoryCursor }>({});
+  const [repairs, setRepairs] = useState<Repair[]>([]);
+  const [next, setNext] = useState<RepairHistoryCursor>();
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let live = true;
+    setBusy(true);
+    setError('');
+    void loadUnitRepairHistory(unitId, request.after).then((page) => {
+      if (!live) return;
+      setRepairs((current) => request.after ? [...current, ...page.repairs] : page.repairs);
+      setNext(page.next);
+    }).catch((failure: Error) => {
+      if (live) setError(failure.message);
+    }).finally(() => {
+      if (live) setBusy(false);
+    });
+    return () => { live = false; };
+  }, [unitId, request]);
+
+  return (
+    <>
+      {repairs.map((repair) => <RepairCard key={repair.id} repair={repair} readOnly />)}
+      {busy && <ActivityIndicator accessibilityLabel="수리 이력 불러오는 중" color={palette.green} />}
+      {error ? (
+        <View style={styles.panel}>
+          <Text accessibilityRole="alert" style={styles.error}>{error}</Text>
+          <Button title="다시 시도" secondary disabled={busy} onPress={() => setRequest({ ...request })} />
+        </View>
+      ) : next ? (
+        <Button title="수리 이력 더보기" secondary disabled={busy} onPress={() => setRequest({ after: next })} />
+      ) : !busy && !repairs.length ? (
+        <View style={styles.panel}><Text style={styles.muted}>이 호실에 등록된 수리 이력이 없어요.</Text></View>
+      ) : null}
+    </>
+  );
+}
+
+function FacilityArchive({ account, personal, children }: {
+  account: User | null; personal: boolean; children: ReactNode;
+}) {
+  const role = getAccountRole(account);
+  const ownerId = personal || role === 'tenant' ? undefined : account?.id;
+  const [directory, setDirectory] = useState<OwnerHistoryDirectory>();
+  const [buildingId, setBuildingId] = useState('');
+  const [unitId, setUnitId] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [loading, setLoading] = useState(!!ownerId);
+  const [error, setError] = useState('');
+  const showUnits = !!ownerId && (role === 'owner' || !!directory?.length);
+  const building = directory?.find((item) => item.id === buildingId) ?? directory?.[0];
+  const unit = building?.units.find((item) => item.id === unitId) ?? building?.units[0];
+
+  useEffect(() => {
+    if (!ownerId) return;
+    let live = true;
+    setLoading(true);
+    setError('');
+    void loadOwnerHistoryDirectory(ownerId).then((buildings) => {
+      if (live) setDirectory(buildings);
+    }).catch((failure: Error) => {
+      if (live) setError(failure.message);
+    }).finally(() => {
+      if (live) setLoading(false);
+    });
+    return () => { live = false; };
+  }, [ownerId, revision]);
+
+  return (
+    <>
+      <PageHeading title="시설 이력" large />
+      {showUnits ? (
+        <>
+          <View style={styles.sectionHeadingRow}>
+            <Text accessibilityRole="header" style={styles.sectionTitle}>호실 선택</Text>
+            <Button title="새로고침" secondary disabled={loading} onPress={() => setRevision((current) => current + 1)} />
+          </View>
+          {loading ? <ActivityIndicator accessibilityLabel="호실 목록 불러오는 중" color={palette.green} /> : error ? (
+            <View style={styles.panel}><Text accessibilityRole="alert" style={styles.error}>{error}</Text></View>
+          ) : building ? (
+            <>
+              <View style={styles.panel}>
+                <Text style={styles.label}>건물</Text>
+                <View style={styles.wrap}>
+                  {directory?.map((item) => <Chip key={item.id} title={item.name} selected={item.id === building.id}
+                    onPress={() => { setBuildingId(item.id); setUnitId(''); }} />)}
+                </View>
+                <Text style={styles.label}>호실</Text>
+                {building.units.length ? (
+                  <View style={styles.wrap}>
+                    {building.units.map((item) => <Chip key={item.id} title={item.label} selected={item.id === unit?.id}
+                      onPress={() => setUnitId(item.id)} />)}
+                  </View>
+                ) : <Text style={styles.muted}>이 건물에 등록된 호실이 없어요.</Text>}
+              </View>
+              {unit && (
+                <>
+                  <View style={styles.unitSummary}>
+                    <View style={styles.unitSummaryIcon}><Icon name="home" size={24} /></View>
+                    <View style={styles.rowText}>
+                      <Text style={styles.muted}>{building.name}</Text>
+                      <Text accessibilityRole="header" style={styles.unitName}>{unit.label} 수리 이력</Text>
+                    </View>
+                    <Text style={styles.statusBadge}>{unit.tenant_id ? '임차인 연결됨' : '연결된 임차인 없음'}</Text>
+                  </View>
+                  <UnitRepairHistory key={unit.id} unitId={unit.id} />
+                </>
+              )}
+            </>
+          ) : (
+            <View style={styles.panel}><Text style={styles.muted}>공동 관리에서 건물과 호실을 등록해 주세요.</Text></View>
+          )}
+        </>
+      ) : (
+        <>
+          {ownerId && !role && error && (
+            <View style={styles.panel}>
+              <Text accessibilityRole="alert" style={styles.error}>{error}</Text>
+              <Button title="다시 시도" secondary onPress={() => setRevision((current) => current + 1)} />
+            </View>
+          )}
+          {ownerId && loading
+            ? <ActivityIndicator accessibilityLabel="호실 목록 확인 중" color={palette.green} />
+            : children}
+        </>
+      )}
+    </>
   );
 }
 
@@ -1044,7 +1499,8 @@ function Roomory() {
       const ownerId = user?.id ?? null;
       if (activeOwner.current !== ownerId) {
         activeOwner.current = ownerId;
-        setScreen((current) => current.name === 'editor' || current.name === 'detail' ? { name: 'home' } : current);
+        setScreen((current) => current.name === 'editor' || current.name === 'detail' || current.name === 'facility'
+          ? { name: 'home' } : current);
       }
       setAccount(user);
     });
@@ -1073,15 +1529,25 @@ function RoomorySession({ account, screen, setScreen }: {
   account: User | null; screen: Screen; setScreen: (screen: Screen) => void;
 }) {
   const ownerId = account?.id ?? null;
-  const [records, setRecords] = useState<Inspection[]>([]);
+  const [diary, setDiary] = useState<Diary>({ records: [], customFacilities: [] });
+  const { records, customFacilities } = diary;
+  const catalog = facilityCatalog(customFacilities);
+  const activeCustomFacilities = customFacilities.filter((entry) => !entry.deleted);
+  const facilityIds = [...builtInFacilityIds, ...activeCustomFacilities.map((entry) => entry.id)];
+  const facilitiesWithRecords = new Set(records.map((record) => record.facilityId));
+  const historyFacilityIds = [...facilityIds, ...customFacilities.filter((entry) =>
+    entry.deleted && facilitiesWithRecords.has(entry.id)).map((entry) => entry.id)];
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [tabHeight, setTabHeight] = useState(70);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const [showAllHomeFacilities, setShowAllHomeFacilities] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const deleteLock = useRef(false);
 
   async function loadRecords() {
     setLoadState('loading');
     try {
-      setRecords(await loadDiary(ownerId));
+      setDiary(await loadDiary(ownerId));
       setLoadState('ready');
     } catch {
       setLoadState('error');
@@ -1099,8 +1565,9 @@ function RoomorySession({ account, screen, setScreen }: {
   }, []);
 
   useEffect(() => {
-    if (screen.name === 'home' || screen.name === 'editor' || screen.name === 'cloud' || screen.name === 'management') return;
+    if (screen.name === 'home' || screen.name === 'editor' || screen.name === 'facility' || screen.name === 'cloud' || screen.name === 'management') return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (deleteLock.current) return true;
       setScreen(screen.name === 'detail'
         ? { name: 'archive', facilityId: screen.facilityId } : { name: 'home' });
       return true;
@@ -1110,6 +1577,54 @@ function RoomorySession({ account, screen, setScreen }: {
 
   function openRecord(record: Inspection) {
     setScreen({ name: 'detail', id: record.id, facilityId: record.facilityId });
+  }
+
+  function confirmDelete(record: Inspection) {
+    if (deleteLock.current) return;
+    const message = [
+      '이 점검 기록과 첨부 사진이 시설 이력에서 삭제돼요.',
+      records.some((item) => item.issueId === record.id) && '연결된 조치 기록은 시설 이력에서 계속 볼 수 있어요.',
+      ownerId && '다른 기기의 백업에도 반영하려면 계정에서 백업을 실행해 주세요.',
+    ].filter(Boolean).join(' ');
+    Alert.alert('점검 기록을 삭제할까요?', message, [
+      { text: '취소', style: 'cancel' },
+      { text: '삭제', style: 'destructive', onPress: () => {
+        if (deleteLock.current) return;
+        deleteLock.current = true;
+        setDeleting(true);
+        void deleteDiary(ownerId, record).then((next) => {
+          setDiary((current) => ({ ...current, records: next }));
+          setScreen({ name: 'archive', facilityId: record.facilityId });
+        }).catch(() => {
+          Alert.alert('기록을 삭제하지 못했어요.', '시설 이력에서 기록을 다시 열어 주세요.');
+        }).finally(() => {
+          deleteLock.current = false;
+          setDeleting(false);
+        });
+      } },
+    ]);
+  }
+
+  function confirmFacilityDelete(facility: CustomFacility) {
+    if (deleteLock.current) return;
+    Alert.alert('시설을 삭제할까요?', facility.space + ' · ' + facility.name + ' 시설을 목록에서 삭제해요.', [
+      { text: '취소', style: 'cancel' },
+      { text: '삭제', style: 'destructive', onPress: () => {
+        if (deleteLock.current) return;
+        deleteLock.current = true;
+        setDeleting(true);
+        void deleteFacility(ownerId, facility.id).then((deleted) => {
+          setDiary((current) => ({ ...current, customFacilities: current.customFacilities.map((entry) =>
+            entry.id === deleted.id ? deleted : entry) }));
+          setScreen({ name: 'archive', personalArchive: true });
+        }).catch((error) => {
+          Alert.alert('시설을 삭제하지 못했어요.', error instanceof Error ? error.message : '잠시 후 다시 시도해 주세요.');
+        }).finally(() => {
+          deleteLock.current = false;
+          setDeleting(false);
+        });
+      } },
+    ]);
   }
 
   if (loadState !== 'ready') {
@@ -1125,32 +1640,45 @@ function RoomorySession({ account, screen, setScreen }: {
   }
 
   if (screen.name === 'cloud') {
-    return <CloudScreen account={account} records={records} onRecords={setRecords}
+    return <CloudScreen account={account} diary={diary} onDiary={setDiary}
       backLabel={tabs.find((tab) => tab.name === screen.from.name)?.label}
       onBack={() => setScreen(screen.from)} />;
   }
 
+  if (screen.name === 'facility') {
+    return <FacilityEditor ownerId={ownerId} onBack={() => setScreen(screen.from)} onSave={(facility) => {
+      setDiary((current) => ({ ...current, customFacilities: [...current.customFacilities, facility] }));
+      setScreen({ name: 'archive', facilityId: facility.id });
+    }} />;
+  }
+
   if (screen.name === 'editor') {
     const issueId = screen.issueId;
-    return <RecordEditor initialFacility={screen.facilityId} issueId={issueId} ownerId={ownerId} records={records}
-      onCancel={() => setScreen(issueId
-        ? { name: 'detail', id: issueId, facilityId: screen.facilityId }
+    const savedRecord = screen.recordId ? records.find((record) => record.id === screen.recordId) : undefined;
+    const returnRecordId = screen.recordId ?? issueId;
+    return <RecordEditor initialFacility={screen.facilityId} issueId={issueId} savedRecord={savedRecord} ownerId={ownerId} records={records}
+      catalog={catalog} facilityIds={facilityIds}
+      onCancel={() => setScreen(returnRecordId
+        ? { name: 'detail', id: returnRecordId, facilityId: screen.facilityId }
         : screen.from ?? { name: 'archive', facilityId: screen.facilityId })}
       onSave={(record) => {
-        setRecords((existing) => [...existing, record]);
+        setDiary((current) => ({ ...current, records: savedRecord
+          ? current.records.map((item) => item.id === record.id ? record : item) : [...current.records, record] }));
         openRecord(record);
       }} />;
   }
 
   if (screen.name === 'detail') {
     const record = records.find((item) => item.id === screen.id);
-    const facility = facilities[screen.facilityId];
+    const facility = catalog[screen.facilityId];
     const related = record?.type === 'issue'
       ? timeline(records, screen.facilityId).filter((item) => item.issueId === record.id)
       : records.filter((item) => item.id === record?.issueId);
     return (
       <>
-        <TopBack label="시설 이력" onPress={() => setScreen({ name: 'archive', facilityId: screen.facilityId })} />
+        <TopBack label="시설 이력" onPress={() => {
+          if (!deleteLock.current) setScreen({ name: 'archive', facilityId: screen.facilityId });
+        }} />
         <ScrollView contentContainerStyle={styles.content}>
           {record ? (
             <>
@@ -1169,16 +1697,27 @@ function RoomorySession({ account, screen, setScreen }: {
                   <Photo key={name} uri={photoFile(ownerId, name).uri} description={'기록 사진 ' + (index + 1)} />
                 ))}
               </View>
-              {(record.type === 'issue' || related.length > 0) && (
+              {(record.type === 'issue' || record.issueId) && (
                 <View style={styles.panel}>
                   <Text style={styles.title}>{record.type === 'issue' ? '연결된 조치' : '연결된 하자'}</Text>
-                  {related.map((item) => <RecordRow key={item.id} item={item} onPress={() => openRecord(item)} />)}
-                  {record.type === 'issue' && (
-                    <Button title="조치 기록 추가" secondary
+                  {related.map((item) => <RecordRow key={item.id} item={item} facility={catalog[item.facilityId]} onPress={() => {
+                    if (!deleteLock.current) openRecord(item);
+                  }} />)}
+                  {record.issueId && !related.length && <Text style={styles.muted}>연결된 하자 기록을 볼 수 없어요.</Text>}
+                  {record.type === 'issue' && facilityIds.includes(record.facilityId) && (
+                    <Button title="조치 기록 추가" secondary disabled={deleting}
                       onPress={() => setScreen({ name: 'editor', facilityId: record.facilityId, issueId: record.id })} />
                   )}
                 </View>
               )}
+              <View style={styles.wrap}>
+                <Button title="기록 수정" secondary disabled={deleting}
+                  onPress={() => setScreen({ name: 'editor', recordId: record.id, facilityId: record.facilityId })} />
+                <Control accessibilityState={{ disabled: deleting }} disabled={deleting}
+                  style={[styles.button, styles.deleteButton]} onPress={() => confirmDelete(record)}>
+                  <Text style={[styles.buttonText, styles.deleteLabel]}>{deleting ? '삭제 중…' : '기록 삭제'}</Text>
+                </Control>
+              </View>
             </>
           ) : <PageHeading title="기록을 찾을 수 없어요." />}
         </ScrollView>
@@ -1186,16 +1725,22 @@ function RoomorySession({ account, screen, setScreen }: {
     );
   }
 
-  const currentFacility = screen.name === 'archive' ? screen.facilityId : undefined;
+  const personalArchive = screen.name === 'archive' && !!(screen.personalArchive || screen.facilityId);
+  const currentFacility = screen.name === 'archive' && screen.facilityId && historyFacilityIds.includes(screen.facilityId)
+    ? screen.facilityId : undefined;
+  const selectedCustomFacility = activeCustomFacilities.find((entry) => entry.id === currentFacility);
   const tabClearance = keyboardVisible ? 0 : tabHeight + 28;
   const rows = screen.name === 'management' ? [] : timeline(records, currentFacility);
+  const homeFacilityLimit = 2;
+  const homeFacilityIds = showAllHomeFacilities ? facilityIds : facilityIds.slice(0, homeFacilityLimit);
   return (
     <View style={styles.tabScreen}>
       <RootHeader keyboardVisible={keyboardVisible} onAccount={() => setScreen({ name: 'cloud', from: screen })} />
       {screen.name === 'management' ? (
-        <CloudScreen account={account} records={records} onRecords={setRecords} management
+        <CloudScreen account={account} diary={diary} onDiary={setDiary} management
           tabClearance={tabClearance} onBack={() => setScreen({ name: 'home' })} />
-      ) : <ScrollView key={screen.name} contentContainerStyle={[styles.content, { paddingBottom: tabClearance }]}>
+      ) : <ScrollView key={personalArchive ? 'personalArchive' : screen.name}
+        contentContainerStyle={[styles.content, { paddingBottom: tabClearance }]}>
         {screen.name === 'home' ? (
           <>
             <PageHeading title="우리 집" large />
@@ -1206,51 +1751,71 @@ function RoomorySession({ account, screen, setScreen }: {
               <Icon name="next" size={17} color={palette.onDark} />
             </Control>
             <View style={styles.homeSection}>
-              <Text accessibilityRole="header" style={styles.sectionTitle}>시설별 기록</Text>
+              <View style={styles.sectionHeadingRow}>
+                <Text accessibilityRole="header" style={styles.sectionTitle}>시설별 기록</Text>
+                <Button title="시설 추가" secondary onPress={() => setScreen({ name: 'facility', from: screen })} />
+              </View>
               <View style={styles.tiles}>
-                {facilityIds.map((id) => (
+                {homeFacilityIds.map((id) => (
                   <Control key={id} onPress={() => setScreen({ name: 'archive', facilityId: id })}
                     style={[styles.tile, id === 'window' && styles.windowTile]}>
                     <View style={styles.tileHeader}>
-                      <View style={styles.tileIcon}><Icon name={id} size={21} /></View>
+                      <View style={styles.tileIcon}><Icon name={isCustomFacilityId(id) ? 'facility' : id} size={21} /></View>
                       <Icon name="next" size={14} color={palette.muted} />
                     </View>
-                    <Text style={styles.muted}>{facilities[id].space}</Text>
-                    <Text style={styles.tileTitle}>{facilities[id].name}</Text>
+                    <Text style={styles.muted}>{catalog[id].space}</Text>
+                    <Text style={styles.tileTitle}>{catalog[id].name}</Text>
                     <Text style={styles.muted}>기록 {records.filter((record) => record.facilityId === id).length}건</Text>
                   </Control>
                 ))}
               </View>
+              {facilityIds.length > homeFacilityLimit && (
+                <Control accessibilityLabel={showAllHomeFacilities ? '시설 접기' : '시설 더보기'}
+                  accessibilityState={{ expanded: showAllHomeFacilities }} style={styles.moreFacilities}
+                  onPress={() => setShowAllHomeFacilities((expanded) => !expanded)}>
+                  <Text style={styles.backText}>{showAllHomeFacilities ? '접기' : '더보기'}</Text>
+                  <Icon name={showAllHomeFacilities ? 'collapse' : 'expand'} size={15} />
+                </Control>
+              )}
             </View>
             <View style={styles.homeSection}>
               <Text accessibilityRole="header" style={styles.sectionTitle}>최근 기록</Text>
               <View style={styles.panel}>
-                {rows.slice(0, 3).map((item) => <RecordRow key={item.id} item={item} onPress={() => openRecord(item)} />)}
+                {rows.slice(0, 3).map((item) => <RecordRow key={item.id} item={item} facility={catalog[item.facilityId]} onPress={() => openRecord(item)} />)}
                 {!rows.length && <Text style={styles.muted}>아직 남긴 기록이 없어요.</Text>}
               </View>
             </View>
           </>
         ) : (
-          <>
-            <PageHeading title="시설 이력" large />
+          <FacilityArchive account={account} personal={personalArchive}>
             <View style={styles.wrap}>
-              <Chip title="전체" selected={!currentFacility} onPress={() => setScreen({ name: 'archive' })} />
-              {facilityIds.map((id) => (
-                <Chip key={id} title={facilities[id].name} selected={currentFacility === id}
+              <Chip title="전체" selected={!currentFacility} onPress={() => setScreen({ name: 'archive', personalArchive: true })} />
+              {historyFacilityIds.map((id) => (
+                <Chip key={id} title={isCustomFacilityId(id) ? catalog[id].space + ' · ' + catalog[id].name : catalog[id].name} selected={currentFacility === id}
                   onPress={() => setScreen({ name: 'archive', facilityId: id })} />
               ))}
             </View>
             <View style={styles.panel}>
-              {rows.map((item) => <RecordRow key={item.id} item={item} onPress={() => openRecord(item)} />)}
+              {rows.map((item) => <RecordRow key={item.id} item={item} facility={catalog[item.facilityId]} onPress={() => openRecord(item)} />)}
               {!rows.length && <Text style={styles.body}>아직 남긴 기록이 없어요.</Text>}
             </View>
-            <Button title="새 기록 작성" onPress={() => setScreen({ name: 'editor', facilityId: currentFacility ?? 'basin', from: screen })} />
-          </>
+            {(!currentFacility || facilityIds.includes(currentFacility)) && <Button title="새 기록 작성" disabled={deleting}
+              onPress={() => setScreen({ name: 'editor', facilityId: currentFacility ?? 'basin', from: screen })} />}
+            {selectedCustomFacility && (
+              <>
+                <Control accessibilityState={{ disabled: deleting || !!rows.length }} disabled={deleting || !!rows.length}
+                  style={[styles.button, styles.deleteButton]} onPress={() => confirmFacilityDelete(selectedCustomFacility)}>
+                  <Text style={[styles.buttonText, styles.deleteLabel]}>{deleting ? '삭제 중…' : '시설 삭제'}</Text>
+                </Control>
+                {!!rows.length && <Text style={styles.muted}>점검 기록이 있는 시설은 삭제할 수 없어요.</Text>}
+              </>
+            )}
+            <Button title="시설 추가" secondary onPress={() => setScreen({ name: 'facility', from: screen })} />
+          </FacilityArchive>
         )}
       </ScrollView>}
       {!keyboardVisible && <TabBar selected={screen.name} onTab={(name) => {
-        if (screen.name !== name) setScreen({ name });
-        else if (screen.name === 'archive' && screen.facilityId) setScreen({ name: 'archive' });
+        if (screen.name !== name || personalArchive) setScreen({ name });
       }} onHeight={setTabHeight} />}
     </View>
   );
@@ -1283,6 +1848,8 @@ export default function App() {
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: palette.canvas },
   content: { width: '100%', maxWidth: 680, alignSelf: 'center', padding: 20, gap: 20, paddingBottom: 32 },
+  sectionStack: { gap: 20 },
+  hidden: { display: 'none' },
   tabScreen: { flex: 1 },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center', gap: 16 },
   topBar: { minHeight: 52, paddingHorizontal: 20, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
@@ -1314,8 +1881,12 @@ const styles = StyleSheet.create({
   label: { fontSize: 16, lineHeight: 22, fontWeight: '600', color: palette.ink },
   muted: { fontSize: 14, lineHeight: 20, color: palette.muted },
   panel: { backgroundColor: palette.paper, borderRadius: 22, padding: 20, gap: 12 },
-  tiles: { flexDirection: 'row', gap: 12 },
-  tile: { padding: 15, flex: 1, borderRadius: 22, gap: 3, backgroundColor: '#E3EDE4' },
+  sectionHeadingRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  moreFacilities: { minHeight: 44, flexDirection: 'row', alignSelf: 'center', alignItems: 'center', gap: 6,
+    paddingHorizontal: 18, borderRadius: 999 },
+  historyToggle: { flexDirection: 'row', alignItems: 'center' },
+  tiles: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
+  tile: { padding: 15, flexBasis: '46%', flexGrow: 1, borderRadius: 22, gap: 3, backgroundColor: '#E3EDE4' },
   windowTile: { backgroundColor: '#E6EEF0' },
   tileHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 4 },
   tileIcon: { width: 37, height: 37, alignItems: 'center', justifyContent: 'center', borderRadius: 19, backgroundColor: palette.paper, marginBottom: 3 },
@@ -1327,14 +1898,21 @@ const styles = StyleSheet.create({
   buttonText: { color: palette.paper, fontSize: 16, fontWeight: '600', textAlign: 'center' },
   secondary: { backgroundColor: 'transparent' },
   secondaryText: { color: palette.green },
+  deleteButton: { backgroundColor: 'transparent', borderColor: palette.warning },
+  deleteLabel: { color: palette.warning },
+  socialButtons: { gap: 10 },
+  socialButton: { flexDirection: 'row', gap: 10, minHeight: 48, alignItems: 'center', justifyContent: 'center',
+    paddingHorizontal: 16, paddingVertical: 8, borderRadius: 12, borderWidth: 1, borderColor: '#747775', backgroundColor: '#FFFFFF' },
+  kakaoButton: { borderColor: '#FEE500', backgroundColor: '#FEE500' },
+  socialIcon: { width: 20, height: 20 },
+  socialLabel: { color: '#1F1F1F', fontSize: 15, fontWeight: '500', flexShrink: 1, textAlign: 'center' },
+  kakaoLabel: { color: 'rgba(0, 0, 0, 0.85)' },
   wrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   chip: { minHeight: 44, borderRadius: 999, borderWidth: 2, borderColor: palette.line, backgroundColor: palette.paper, justifyContent: 'center', paddingHorizontal: 13 },
   chipActive: { borderColor: palette.focus, backgroundColor: palette.mint },
   chipText: { color: palette.ink, fontSize: 14, fontWeight: '500', textAlign: 'center' },
   chipTextActive: { color: palette.green, fontWeight: '700' },
-  managementToolbar: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   segmentGroup: { flexDirection: 'row', minHeight: 48, padding: 4, gap: 3, borderRadius: 16, backgroundColor: '#E4EAE5' },
-  toolbarSegments: { flex: 1 },
   segment: { flex: 1, paddingHorizontal: 5, paddingVertical: 7, minHeight: 44, borderRadius: 12, justifyContent: 'center', alignItems: 'center' },
   segmentSelected: { backgroundColor: palette.paper },
   segmentLabel: { fontSize: 15, fontWeight: '600', textAlign: 'center', color: palette.muted },

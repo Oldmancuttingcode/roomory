@@ -19,9 +19,95 @@ export const facilities = {
       ['하단 레일', '레일과 아래쪽 창틀에 물기나 이물질이 있는지 남겨 주세요.'],
     ],
   },
+  kitchen_sink: {
+    space: '주방',
+    name: '싱크대',
+    tint: '#DFEBE6',
+    guide: [
+      ['싱크대 전경', '상판과 싱크볼이 함께 보이도록 찍어 주세요.'],
+      ['수전과 배수구', '물때나 파손이 있다면 위치와 상태가 함께 보이도록 찍어 주세요.'],
+      ['싱크대 아래 배관', '하부장을 열 수 있다면 배관 주변의 물기나 변색을 기록해 주세요.'],
+    ],
+  },
+  toilet: {
+    space: '욕실',
+    name: '변기',
+    tint: '#E5EDE9',
+    guide: [
+      ['변기 전경', '변기와 바닥이 함께 보이도록 찍어 주세요.'],
+      ['시트와 바닥 접합부', '깨짐이나 물기가 있는 부분을 가까이에서 찍어 주세요.'],
+    ],
+  },
+  shower: {
+    space: '욕실',
+    name: '샤워기',
+    tint: '#DEEBEF',
+    guide: [
+      ['샤워기 전경', '샤워기 헤드, 호스, 수전이 함께 보이도록 찍어 주세요.'],
+      ['호스와 수전 연결부', '물이 새거나 부식된 연결부가 있다면 가까이에서 찍어 주세요.'],
+    ],
+  },
+  entrance_door: {
+    space: '현관',
+    name: '현관문',
+    tint: '#E9E7DE',
+    guide: [
+      ['현관문 전경', '문과 문틀이 함께 보이도록 찍어 주세요.'],
+      ['손잡이와 문틀', '손잡이나 문틀에 헐거움, 긁힘, 틈이 있다면 기록해 주세요.'],
+    ],
+  },
+  wall_ceiling: {
+    space: '실내',
+    name: '벽·천장',
+    tint: '#E9E9E1',
+    guide: [
+      ['벽과 천장 전경', '어느 방의 어느 벽인지 알아볼 수 있도록 주변과 함께 찍어 주세요.'],
+      ['변색이나 손상 부위', '얼룩, 균열, 벽지 들뜸이 있다면 가까이에서 찍어 주세요.'],
+    ],
+  },
+  floor: {
+    space: '실내',
+    name: '바닥',
+    tint: '#ECE7E1',
+    guide: [
+      ['바닥 전경', '방 안의 위치를 알아볼 수 있도록 바닥과 주변을 함께 찍어 주세요.'],
+      ['찍힘이나 들뜸 부위', '마감재의 찍힘, 긁힘, 들뜸이 있다면 가까이에서 찍어 주세요.'],
+    ],
+  },
 } as const;
 
-export type FacilityId = keyof typeof facilities;
+export type BuiltInFacilityId = keyof typeof facilities;
+export type CustomFacilityId = `custom-${string}`;
+export type FacilityId = BuiltInFacilityId | CustomFacilityId;
+export type CustomFacility = { id: CustomFacilityId; space: string; name: string; deleted?: boolean };
+export type Facility = { space: string; name: string; tint: string; guide: readonly (readonly [string, string])[] };
+export const builtInFacilityIds = Object.keys(facilities) as BuiltInFacilityId[];
+
+const customFacilityGuide = [
+  ['시설 전경', '시설과 주변 위치가 함께 보이도록 찍어 주세요.'],
+  ['문제 부위', '흠집이나 손상이 있다면 가까이에서 상태가 잘 보이도록 찍어 주세요.'],
+] as const;
+
+export function isCustomFacilityId(id: unknown): id is CustomFacilityId {
+  return typeof id === 'string' && id.length <= 64 && /^custom-[a-z0-9]+-[a-z0-9]+$/.test(id);
+}
+
+export function sameFacilityLabel(a: { space: string; name: string }, b: { space: string; name: string }) {
+  return a.space.toLowerCase() === b.space.toLowerCase() && a.name.toLowerCase() === b.name.toLowerCase();
+}
+
+export function facilityCatalog(customFacilities: CustomFacility[]): Record<FacilityId, Facility> {
+  return {
+    ...facilities,
+    ...Object.fromEntries(customFacilities.map((facility) => [facility.id, {
+      ...facility,
+      name: facility.deleted ? facility.name + ' (삭제된 시설)' :
+        Object.values(facilities).some((preset) => sameFacilityLabel(preset, facility))
+          ? facility.name + ' (직접 추가)' : facility.name,
+      tint: '#DFEBE6', guide: customFacilityGuide,
+    }])),
+  };
+}
 
 export const recordTypes = {
   arrival: '입주 점검',
@@ -34,7 +120,7 @@ export const recordTypes = {
 export type RecordType = keyof typeof recordTypes;
 export const standardTypes = ['arrival', 'living', 'departure', 'issue'] as const;
 
-export type DraftPhoto = { uri: string; extension: string };
+export type DraftPhoto = { uri: string } & ({ extension: string } | { savedName: string });
 export type Draft = {
   facilityId: FacilityId;
   type: RecordType;
@@ -47,6 +133,8 @@ export type Draft = {
 export type Inspection = Omit<Draft, 'photos'> & {
   id: string;
   createdAt: string;
+  updatedAt?: string;
+  deletedAt?: string;
   photoNames: string[];
 };
 
@@ -68,7 +156,7 @@ export function createDraft(facilityId: FacilityId, issueId?: string): Draft {
   };
 }
 
-export function validateDraft(draft: Draft, records: Inspection[]) {
+export function validateDraft(draft: Draft, records: Inspection[], editing = false) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(draft.date)) {
     return '날짜를 YYYY-MM-DD 형식으로 입력해 주세요.';
   }
@@ -81,7 +169,8 @@ export function validateDraft(draft: Draft, records: Inspection[]) {
   }
   if (
     draft.type === 'action' &&
-    !records.some((record) => record.id === draft.issueId && record.type === 'issue' &&
+    !editing &&
+    !records.some((record) => !record.deletedAt && record.id === draft.issueId && record.type === 'issue' &&
       record.facilityId === draft.facilityId)
   ) {
     return '이 시설의 하자 기록에서 조치를 추가해 주세요.';

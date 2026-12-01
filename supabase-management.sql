@@ -39,7 +39,8 @@ create table public.roomory_repairs (
   id uuid primary key,
   unit_id uuid not null references public.roomory_units(id),
   tenant_id uuid not null default auth.uid() references auth.users(id),
-  facility_id text not null check (facility_id in ('basin','window')),
+  facility_id text not null constraint roomory_repairs_builtin_facility_check
+    check (facility_id in ('basin','window','kitchen_sink','toilet','shower','entrance_door','wall_ceiling','floor')),
   description text not null check (char_length(trim(description)) between 1 and 1600),
   photos text[] not null default '{}' check (cardinality(photos) <= 12),
   status text not null default 'received' check (status in ('received','in_progress','done','confirmed')),
