@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import type { ComponentRef, ReactNode } from 'react';
 import {
   AccessibilityInfo, ActivityIndicator, Alert as NativeAlert, AppState, BackHandler, Image, Keyboard, Platform, Pressable, ScrollView, Share, StatusBar,
-  StyleSheet, Text, TextInput, View,
+  StyleSheet, Text, TextInput, useWindowDimensions, View,
 } from 'react-native';
 import type { PressableProps, TextInputProps } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -81,9 +81,10 @@ const icons = {
 function Icon({ name, size = 21, color = palette.green }: {
   name: keyof typeof icons; size?: number; color?: string;
 }) {
+  const symbol = icons[name];
   return (
     <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-      <SymbolView name={icons[name]} size={size} tintColor={color} />
+      <SymbolView name={{ ...symbol, web: symbol.android }} size={size} tintColor={color} />
     </View>
   );
 }
@@ -94,7 +95,8 @@ function GlassBackground() {
   const useGlass = useContext(UseGlass);
   return useGlass
     ? <GlassView pointerEvents="none" glassEffectStyle="regular" style={styles.glassBackground} />
-    : <View pointerEvents="none" style={[styles.glassBackground, styles.glassFallback]} />;
+    : <View pointerEvents="none" style={[styles.glassBackground, styles.glassFallback,
+        Platform.OS === 'web' && styles.glassWeb]} />;
 }
 
 function Control({ style, disabled, darkSurface = false, ...props }: PressableProps & { darkSurface?: boolean }) {
@@ -2036,6 +2038,9 @@ function RoomorySession({ account, screen, setScreen }: {
 }
 
 export default function App() {
+  const { width } = useWindowDimensions();
+  const isWeb = Platform.OS === 'web';
+  const centerPhone = isWeb && width >= 480;
   const [reduceTransparency, setReduceTransparency] = useState(false);
   useEffect(() => {
     if (Platform.OS !== 'ios') return;
@@ -2049,8 +2054,8 @@ export default function App() {
   const useGlass = Platform.OS === 'ios' && !reduceTransparency && isGlassEffectAPIAvailable() && isLiquidGlassAvailable();
   return (
     <UseGlass.Provider value={useGlass}>
-      <SafeAreaProvider>
-        <SafeAreaView style={styles.safe}>
+      <SafeAreaProvider style={centerPhone && styles.webStage}>
+        <SafeAreaView style={[styles.safe, isWeb && styles.webPhone, centerPhone && styles.webPhoneFramed]}>
           <StatusBar barStyle="dark-content" />
           <Roomory />
         </SafeAreaView>
@@ -2059,8 +2064,21 @@ export default function App() {
   );
 }
 
+const webGlass = {
+  backgroundColor: 'rgba(255, 255, 255, 0.82)',
+  borderColor: 'rgba(255, 255, 255, 0.95)',
+  boxShadow: '0 3px 16px rgba(25, 38, 32, 0.12)',
+  backdropFilter: 'blur(18px) saturate(150%)',
+};
+
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: palette.canvas },
+  webStage: { alignItems: 'center', justifyContent: 'center', padding: 16, backgroundColor: '#E2E9E4' },
+  webPhone: { width: '100%' },
+  webPhoneFramed: {
+    maxWidth: 430, maxHeight: 900, overflow: 'hidden', borderRadius: 28,
+    boxShadow: '0 12px 48px rgba(25, 38, 32, 0.18)',
+  },
   content: { width: '100%', maxWidth: 680, alignSelf: 'center', padding: 20, gap: 20, paddingBottom: 32 },
   sectionStack: { gap: 20 },
   hidden: { display: 'none' },
@@ -2076,6 +2094,7 @@ const styles = StyleSheet.create({
   accountButton: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },
   glassBackground: { ...StyleSheet.absoluteFill, borderRadius: 999 },
   glassFallback: { backgroundColor: palette.paper, borderWidth: StyleSheet.hairlineWidth, borderColor: palette.line },
+  glassWeb: webGlass,
   tabPosition: { position: 'absolute', left: 0, right: 0, bottom: 6, alignItems: 'center', paddingHorizontal: 18 },
   tabBar: { flexDirection: 'row', width: '100%', maxWidth: 450, borderRadius: 999, padding: 5, gap: 4 },
   tab: { flex: 1, minHeight: 54, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 5, paddingVertical: 6, gap: 4, borderRadius: 999 },
