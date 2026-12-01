@@ -24,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: aa0533371da34d8b23188fd17f56f1157b4d9dbd
+          ref: 2282610278eb24bfe7e9fe901d95c16345b61e5c
       - uses: actions/setup-node@v4
         with:
           node-version: 24
