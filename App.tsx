@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, createElement, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { ComponentRef, ReactNode } from 'react';
 import {
   AccessibilityInfo, ActivityIndicator, Alert as NativeAlert, AppState, BackHandler, Image, Keyboard, Platform, Pressable, ScrollView, Share, StatusBar,
@@ -576,7 +576,11 @@ function RootHeader({ onAccount, keyboardVisible }: { onAccount: () => void; key
     <View style={styles.topBar}>
       <View style={styles.wordmark}>
         <View style={styles.brandMark}><View style={styles.brandDoor} /></View>
-        <Text style={styles.brand}>ROOMORY</Text>
+        <Text style={styles.brand}>
+          {Platform.OS === 'web'
+            ? createElement('span', { translate: 'no', className: 'notranslate' }, 'ROOMORY')
+            : 'ROOMORY'}
+        </Text>
       </View>
       {keyboardVisible ? (
         <Control onPress={Keyboard.dismiss} style={styles.backButton}>
