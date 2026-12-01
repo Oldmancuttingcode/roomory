@@ -1,6 +1,5 @@
-import { File } from 'expo-file-system';
 import { cloud } from './cloud';
-import { photoUri } from './storage';
+import { photoFile } from './storage';
 import type { FacilityId } from './records';
 
 export const unitStatuses = { normal: '정상', attention: '확인 필요', maintenance: '관리 중' } as const;
@@ -61,6 +60,7 @@ export async function addUnit(buildingId: string, label: string) {
 
 export async function createInvite(unitId: string) {
   const { data, error } = await client().from('roomory_invites').insert({ unit_id: unitId }).select('code').single();
+  if (error?.code === 'RM006') throw new Error('이미 임차인이 연결된 호실이에요. 새로고침해 주세요.');
   check(error, '초대 코드를 만들지 못했어요.');
   if (!data) throw new Error('초대 코드가 반환되지 않았어요.');
   return data.code as string;
@@ -85,6 +85,12 @@ export async function acceptInvite(input: string): Promise<string> {
     throw new Error((error && inviteErrors[error.code]) || '호실에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.');
   }
   return data;
+}
+
+export async function endTenancy(unitId: string, tenantId: string) {
+  const { error } = await client().rpc('roomory_end_tenancy', { target: unitId, expected_tenant: tenantId });
+  if (error?.code === 'RM007') throw new Error('연결된 임차인이 바뀌었어요. 새로고침하고 다시 확인해 주세요.');
+  check(error, '퇴실을 처리하지 못했어요. 새로고침한 뒤 다시 시도해 주세요.');
 }
 
 export async function saveUnit(unitId: string, status: UnitStatus, note: string) {
@@ -123,7 +129,7 @@ export async function sendRepair(input: {
   const photos: string[] = [];
   for (const [index, name] of input.photoNames.entries()) {
     const mime = mimeTypes[name.split('.').pop()?.toLowerCase() ?? ''];
-    const file = new File(photoUri(name));
+    const file = photoFile(data.user.id, name);
     if (!file.exists) throw new Error('선택한 사진을 기기에서 찾을 수 없어요. 시설 이력에서 사진을 확인해 주세요.');
     if (!mime || file.size > 20 * 1024 * 1024) throw new Error('선택한 사진의 파일 형식과 크기(20MB 이하)를 확인해 주세요.');
     const path = [data.user.id, input.id, index + '-' + name].join('/');
@@ -147,6 +153,7 @@ export async function sendRepair(input: {
       && existing.facility_id === input.facilityId && existing.description === input.description
       && existing.photos.length === photos.length && photos.every((path, index) => path === existing.photos[index])) return;
   }
+  if (insertError?.code === 'RM008') throw new Error('이 호실 연결이 종료됐어요. 새로고침해 주세요.');
   check(insertError, '수리 요청을 보내지 못했어요. 다시 전송해 주세요.');
 }
 
@@ -161,5 +168,6 @@ export async function changeRepair(id: string, status: RepairStatus, visitAt: st
   const { error } = await client().rpc('roomory_change_repair', {
     target: id, next_status: status, planned_visit: visitAt, note,
   });
+  if (error?.code === 'RM008') throw new Error('이 호실 연결이 종료됐어요. 새로고침해 주세요.');
   check(error, '수리 상태를 변경하지 못했어요. 최신 상태를 확인해 주세요.');
 }

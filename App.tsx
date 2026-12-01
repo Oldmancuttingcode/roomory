@@ -10,14 +10,15 @@ import * as ImagePicker from 'expo-image-picker';
 import { GlassView, isGlassEffectAPIAvailable, isLiquidGlassAvailable } from 'expo-glass-effect';
 import { SymbolView } from 'expo-symbols';
 import type { SymbolViewProps } from 'expo-symbols';
+import type { User } from '@supabase/supabase-js';
 import {
   createDraft, facilities, recordTypes, standardTypes, timeline, validateDraft,
 } from './src/records';
 import type { Draft, DraftPhoto, FacilityId, Inspection } from './src/records';
-import { loadDiary, photoUri, saveDiary } from './src/storage';
-import { cloud, uploadDiary } from './src/cloud';
+import { guestDiaryCount, loadDiary, moveGuestDiary, photoFile, saveDiary } from './src/storage';
+import { cloud, restoreDiary, uploadDiary } from './src/cloud';
 import {
-  acceptInvite, addBuilding, addUnit, changeRepair, createInvite, loadManagement, publishNotice,
+  acceptInvite, addBuilding, addUnit, changeRepair, createInvite, endTenancy, loadManagement, publishNotice,
   repairStatuses, requestId, saveUnit, sendRepair, unitStatuses, viewRepairPhoto,
 } from './src/management';
 import type { ManagementData, Notice, Repair, Unit, UnitStatus } from './src/management';
@@ -194,9 +195,9 @@ function photosFromAssets(assets: ImagePicker.ImagePickerAsset[]): DraftPhoto[] 
 }
 
 function RecordEditor({
-  initialFacility, issueId, records, onCancel, onSave,
+  initialFacility, issueId, ownerId, records, onCancel, onSave,
 }: {
-  initialFacility: FacilityId; issueId?: string; records: Inspection[];
+  initialFacility: FacilityId; issueId?: string; ownerId: string | null; records: Inspection[];
   onCancel: () => void; onSave: (record: Inspection) => void;
 }) {
   const [draft, setDraft] = useState(() => createDraft(initialFacility, issueId));
@@ -278,7 +279,7 @@ function RecordEditor({
     setBusy(true);
     setError(undefined);
     try {
-      const entry = await saveDiary(draft, records);
+      const entry = await saveDiary(ownerId, draft);
       setBusy(false);
       onSave(entry);
     } catch {
@@ -457,35 +458,29 @@ function RecordRow({ item, onPress }: { item: Inspection; onPress: () => void })
   );
 }
 
-function CloudScreen({ records, onBack, backLabel, management = false, tabClearance }: {
+function CloudScreen({ account, records, onRecords, onBack, backLabel, management = false, tabClearance }: {
+  account: User | null; onRecords: (records: Inspection[]) => void;
   records: Inspection[]; onBack: () => void; backLabel?: string; management?: boolean; tabClearance?: number;
 }) {
   const client = cloud;
-  const [account, setAccount] = useState<string | null>(null);
-  const [initializing, setInitializing] = useState(!!client);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const [guestCount, setGuestCount] = useState(0);
   const lock = useRef(false);
+  const ownerId = account?.id;
 
   useEffect(() => {
-    if (!client) return;
-    const { data } = client.auth.onAuthStateChange((_event, session) => {
-      setAccount(session?.user.email ?? null);
-      setInitializing(false);
+    if (!ownerId || management) return;
+    let live = true;
+    void guestDiaryCount(ownerId).then((count) => {
+      if (live) setGuestCount(count);
+    }).catch(() => {
+      if (live) setMessage('이 기기의 로그인 전 기록을 확인하지 못했어요.');
     });
-    if (AppState.currentState === 'active') void client.auth.startAutoRefresh();
-    const listener = AppState.addEventListener('change', (state) => {
-      if (state === 'active') void client.auth.startAutoRefresh();
-      else void client.auth.stopAutoRefresh();
-    });
-    return () => {
-      listener.remove();
-      data.subscription.unsubscribe();
-      void client.auth.stopAutoRefresh();
-    };
-  }, [client]);
+    return () => { live = false; };
+  }, [ownerId, management]);
 
   useEffect(() => {
     const listener = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -515,23 +510,40 @@ function CloudScreen({ records, onBack, backLabel, management = false, tabCleara
       {backLabel && <TopBack label={backLabel} onPress={() => { if (!lock.current) onBack(); }} />}
       <FormScrollView tabClearance={tabClearance}>
         <PageHeading title={management ? '공동 관리' : '계정'} large />
-        {(!management || !account || initializing) && <View style={styles.panel}>
+        {(!management || !account) && <View style={styles.panel}>
           {!client ? (
             <Text style={styles.body}>Supabase 연결 설정이 필요해요. README의 DB 연결 단계를 확인해 주세요.</Text>
-          ) : initializing ? (
-            <ActivityIndicator color={palette.green} />
           ) : account ? (
             <>
-              <Text style={styles.label}>{account}</Text>
+              <Text style={styles.label}>{account.email ?? '룸모리 계정'}</Text>
               <View style={styles.guide}>
-                <Text accessibilityRole="header" style={styles.title}>개인 기록 DB 등록</Text>
-                <Text style={styles.body}>이 기기의 개인 기록 {records.length}건과 첨부 사진을 위 계정으로 올려요.</Text>
+                <Text accessibilityRole="header" style={styles.title}>개인 기록 백업 및 복원</Text>
+                <Text style={styles.body}>이 계정에 저장된 기기 기록 {records.length}건과 사진을 백업할 수 있어요.</Text>
               </View>
-              <Button title={busy ? '처리 중…' : '기록과 사진 등록'} disabled={busy || !records.length}
+              <Button title="기록과 사진 백업" disabled={busy || !records.length}
                 onPress={() => void run(async () => {
-                  const counts = await uploadDiary(records);
-                  setMessage('기록 ' + counts.recordCount + '건과 사진 ' + counts.photoCount + '장을 등록했어요.');
+                  const counts = await uploadDiary(account.id, records);
+                  setMessage('기록 ' + counts.recordCount + '건과 사진 ' + counts.photoCount + '장을 백업했어요.');
                 })} />
+              <Button title="백업에서 복원" secondary disabled={busy}
+                onPress={() => void run(async () => {
+                  const restored = await restoreDiary(account.id);
+                  onRecords(restored.records);
+                  setMessage(restored.backupCount
+                    ? '백업 기록 ' + restored.backupCount + '건과 첨부 사진을 확인해 시설 이력에 반영했어요.'
+                    : '이 계정에 백업된 기록이 없어요.');
+                })} />
+              {guestCount > 0 && <Button title={'로그인 전 기록 옮기기 (' + guestCount + '건)'} secondary disabled={busy}
+                onPress={() => Alert.alert('이 계정으로 기록을 옮길까요?',
+                  '로그인 없이 저장한 이 기기의 기록과 사진을 ' + (account.email ?? '현재 계정') +
+                  '(으)로 옮겨요. 옮기면 이 계정으로 로그인해 볼 수 있어요.', [
+                    { text: '취소', style: 'cancel' },
+                    { text: '옮기기', onPress: () => void run(async () => {
+                      onRecords(await moveGuestDiary(account.id));
+                      setGuestCount(0);
+                      setMessage('기기 기록을 이 계정으로 옮겼어요. 새 기기에서도 보려면 백업해 주세요.');
+                    }) },
+                  ])} />}
               <Button title="로그아웃" secondary disabled={busy} onPress={() => void run(async () => {
                 const { error } = await client.auth.signOut({ scope: 'local' });
                 if (error) throw new Error('로그아웃하지 못했어요. 다시 시도해 주세요.');
@@ -553,9 +565,10 @@ function CloudScreen({ records, onBack, backLabel, management = false, tabCleara
                 })} />
             </>
           )}
+          {busy && <ActivityIndicator color={palette.green} />}
           {!!message && <Text accessibilityRole="alert" style={styles.body}>{message}</Text>}
         </View>}
-        {management && account && !initializing && <ManagementHub key={account} records={records} />}
+        {management && account && <ManagementHub records={records} />}
       </FormScrollView>
     </>
   );
@@ -762,12 +775,17 @@ function OwnerUnit({ unit, data, busy, run }: { unit: Unit; data: ManagementData
   const [note, setNote] = useState(entry?.note ?? '');
   const [result, setResult] = useState<ManagementResult>();
   const [code, setCode] = useState('');
+  const [tenancyResult, setTenancyResult] = useState<ManagementResult>();
+  const tenantId = unit.tenant_id;
   const repairs = data.repairs.filter((repair) => repair.unit_id === unit.id);
   const pending = repairs.filter(activeRepair);
   useEffect(() => {
     setStatus(entry?.status ?? 'normal');
     setNote(entry?.note ?? '');
   }, [entry?.status, entry?.note]);
+  useEffect(() => {
+    if (tenantId) setCode('');
+  }, [tenantId]);
   // Keep cards in one keyed list so status changes preserve their feedback and open photo.
   return [
     <View key="unit-summary" style={styles.unitSummary}>
@@ -794,6 +812,16 @@ function OwnerUnit({ unit, data, busy, run }: { unit: Unit; data: ManagementData
           });
         }} />
       </>}
+      {tenantId && <Button title="퇴실 처리" secondary disabled={busy}
+        onPress={() => Alert.alert(unit.label + ' 퇴실을 처리할까요?',
+          '현재 임차인의 호실 연결과 기존 초대 코드를 종료해요. 수리 이력은 보관되며 새 임차인에게는 보이지 않아요.', [
+            { text: '취소', style: 'cancel' },
+            { text: '퇴실 처리', style: 'destructive', onPress: () => run(async () => {
+              await endTenancy(unit.id, tenantId);
+              setCode('');
+            }, '퇴실을 처리했어요. 같은 호실에 새 임차인을 초대할 수 있어요.', setTenancyResult) },
+          ])} />}
+      <ManagementMessage result={tenancyResult} />
       <Text style={styles.label}>관리 상태</Text>
       <View style={styles.wrap}>
         {(Object.keys(unitStatuses) as UnitStatus[]).map((value) => <Chip key={value} title={unitStatuses[value]}
@@ -823,6 +851,8 @@ function TenantManagement({ data, records, busy, run }: { data: ManagementData; 
   const repairs = data.repairs.filter((repair) => repair.unit_id === unit?.id && repair.tenant_id === data.userId);
   const current = [...repairs.filter((repair) => repair.status === 'done'), ...repairs.filter(activeRepair)];
   const confirmed = repairs.filter((repair) => repair.status === 'confirmed');
+  const connectedUnits = new Set(units.map(({ id }) => id));
+  const past = data.repairs.filter((repair) => repair.tenant_id === data.userId && !connectedUnits.has(repair.unit_id));
   return [
     ...(unit && building ? [
       units.length > 1 && <View key="unit-picker" style={styles.wrap}>
@@ -861,6 +891,8 @@ function TenantManagement({ data, records, busy, run }: { data: ManagementData; 
     </View>,
     confirmed.length > 0 && <PageHeading key="confirmed-heading" title="확인한 수리 요청" />,
     ...confirmed.map((repair) => <RepairCard key={repair.id} repair={repair} busy={busy} run={run} />),
+    past.length > 0 && <PageHeading key="past-heading" title="이전 호실 수리 이력" />,
+    ...past.map((repair) => <RepairCard key={repair.id} repair={repair} readOnly busy={busy} run={run} />),
   ];
 }
 
@@ -894,7 +926,8 @@ function RepairForm({ unit, records, busy, run }: { unit: Unit; records: Inspect
         </View>
         {record?.photoNames.map((name, index) => (
           <View key={name} style={styles.photoOption}>
-            <Image accessible accessibilityLabel={'점검 사진 ' + (index + 1)} source={{ uri: photoUri(name) }} style={styles.thumbnail} />
+            <Image accessible accessibilityLabel={'점검 사진 ' + (index + 1)}
+              source={{ uri: photoFile(unit.tenant_id, name).uri }} style={styles.thumbnail} />
             <Chip title={'사진 ' + (index + 1) + (photos.includes(name) ? ' 공유 선택됨' : ' 공유')}
               selected={photos.includes(name)} disabled={busy} onPress={() => setPhotos((current) => current.includes(name)
                 ? current.filter((photo) => photo !== name) : current.length < 12 ? [...current, name] : current)} />
@@ -936,7 +969,9 @@ function localVisit(value: string | null) {
     + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
 }
 
-function RepairCard({ repair, owner = false, busy, run }: { repair: Repair; owner?: boolean } & ManagementActions) {
+function RepairCard({ repair, owner = false, readOnly = false, busy, run }: {
+  repair: Repair; owner?: boolean; readOnly?: boolean;
+} & ManagementActions) {
   const [visit, setVisit] = useState(localVisit(repair.visit_at));
   const [note, setNote] = useState(repair.action_note);
   const [result, setResult] = useState<ManagementResult>();
@@ -947,7 +982,7 @@ function RepairCard({ repair, owner = false, busy, run }: { repair: Repair; owne
     setVisit(localVisit(repair.visit_at));
     setNote(repair.action_note);
   }, [repair.visit_at, repair.action_note]);
-  const canAct = owner && (repair.status === 'received' || repair.status === 'in_progress');
+  const canAct = owner && activeRepair(repair);
   return (
     <View style={styles.panel}>
       <View style={styles.repairTitleRow}>
@@ -983,7 +1018,7 @@ function RepairCard({ repair, owner = false, busy, run }: { repair: Repair; owne
           )} />
         </View>
       </>}
-      {!owner && repair.status === 'done' && <View style={styles.wrap}>
+      {!owner && !readOnly && repair.status === 'done' && <View style={styles.wrap}>
         <Button title="수리 결과 확인" disabled={busy} onPress={() => run(
           () => changeRepair(repair.id, 'confirmed'), '수리 결과를 확인했어요.', setResult,
         )} />
@@ -998,22 +1033,62 @@ function RepairCard({ repair, owner = false, busy, run }: { repair: Repair; owne
 
 function Roomory() {
   const [screen, setScreen] = useState<Screen>({ name: 'home' });
+  const [account, setAccount] = useState<User | null | undefined>(cloud ? undefined : null);
+  const activeOwner = useRef<string | null | undefined>(cloud ? undefined : null);
+
+  useEffect(() => {
+    const client = cloud;
+    if (!client) return;
+    const { data } = client.auth.onAuthStateChange((_event, session) => {
+      const user = session?.user ?? null;
+      const ownerId = user?.id ?? null;
+      if (activeOwner.current !== ownerId) {
+        activeOwner.current = ownerId;
+        setScreen((current) => current.name === 'editor' || current.name === 'detail' ? { name: 'home' } : current);
+      }
+      setAccount(user);
+    });
+    if (AppState.currentState === 'active') void client.auth.startAutoRefresh();
+    const listener = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void client.auth.startAutoRefresh();
+      else void client.auth.stopAutoRefresh();
+    });
+    return () => {
+      listener.remove();
+      data.subscription.unsubscribe();
+      void client.auth.stopAutoRefresh();
+    };
+  }, []);
+
+  if (account === undefined) {
+    return <View style={styles.center}><ActivityIndicator color={palette.green} /></View>;
+  }
+  const ownerId = account?.id ?? null;
+  return <RoomorySession key={ownerId ?? 'guest'} account={account} screen={screen} setScreen={(next) => {
+    if (activeOwner.current === ownerId) setScreen(next);
+  }} />;
+}
+
+function RoomorySession({ account, screen, setScreen }: {
+  account: User | null; screen: Screen; setScreen: (screen: Screen) => void;
+}) {
+  const ownerId = account?.id ?? null;
   const [records, setRecords] = useState<Inspection[]>([]);
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [tabHeight, setTabHeight] = useState(70);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
 
-  async function restore() {
+  async function loadRecords() {
     setLoadState('loading');
     try {
-      setRecords(await loadDiary());
+      setRecords(await loadDiary(ownerId));
       setLoadState('ready');
     } catch {
       setLoadState('error');
     }
   }
 
-  useEffect(() => { void restore(); }, []);
+  useEffect(() => { void loadRecords(); }, []);
 
   useEffect(() => {
     const show = Keyboard.addListener(Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow', () => {
@@ -1043,20 +1118,21 @@ function Roomory() {
         {loadState === 'loading' ? <ActivityIndicator color={palette.green} />
           : <>
             <Text style={styles.title}>기록을 불러오지 못했어요.</Text>
-            <Button title="다시 불러오기" secondary onPress={() => void restore()} />
+            <Button title="다시 불러오기" secondary onPress={() => void loadRecords()} />
           </>}
       </View>
     );
   }
 
   if (screen.name === 'cloud') {
-    return <CloudScreen records={records} backLabel={tabs.find((tab) => tab.name === screen.from.name)?.label}
+    return <CloudScreen account={account} records={records} onRecords={setRecords}
+      backLabel={tabs.find((tab) => tab.name === screen.from.name)?.label}
       onBack={() => setScreen(screen.from)} />;
   }
 
   if (screen.name === 'editor') {
     const issueId = screen.issueId;
-    return <RecordEditor initialFacility={screen.facilityId} issueId={issueId} records={records}
+    return <RecordEditor initialFacility={screen.facilityId} issueId={issueId} ownerId={ownerId} records={records}
       onCancel={() => setScreen(issueId
         ? { name: 'detail', id: issueId, facilityId: screen.facilityId }
         : screen.from ?? { name: 'archive', facilityId: screen.facilityId })}
@@ -1090,7 +1166,7 @@ function Roomory() {
               <View style={styles.panel}>
                 <Text style={styles.title}>사진 {record.photoNames.length}장</Text>
                 {record.photoNames.map((name, index) => (
-                  <Photo key={name} uri={photoUri(name)} description={'기록 사진 ' + (index + 1)} />
+                  <Photo key={name} uri={photoFile(ownerId, name).uri} description={'기록 사진 ' + (index + 1)} />
                 ))}
               </View>
               {(record.type === 'issue' || related.length > 0) && (
@@ -1117,7 +1193,8 @@ function Roomory() {
     <View style={styles.tabScreen}>
       <RootHeader keyboardVisible={keyboardVisible} onAccount={() => setScreen({ name: 'cloud', from: screen })} />
       {screen.name === 'management' ? (
-        <CloudScreen records={records} management tabClearance={tabClearance} onBack={() => setScreen({ name: 'home' })} />
+        <CloudScreen account={account} records={records} onRecords={setRecords} management
+          tabClearance={tabClearance} onBack={() => setScreen({ name: 'home' })} />
       ) : <ScrollView key={screen.name} contentContainerStyle={[styles.content, { paddingBottom: tabClearance }]}>
         {screen.name === 'home' ? (
           <>
