@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { ComponentRef, ReactNode } from 'react';
 import {
-  AccessibilityInfo, ActivityIndicator, Alert, AppState, BackHandler, Image, Keyboard, Platform, Pressable, ScrollView, Share, StatusBar,
+  AccessibilityInfo, ActivityIndicator, Alert as NativeAlert, AppState, BackHandler, Image, Keyboard, Platform, Pressable, ScrollView, Share, StatusBar,
   StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import type { PressableProps, TextInputProps } from 'react-native';
@@ -17,6 +17,7 @@ import {
 import type { BuiltInFacilityId, CustomFacility, Draft, Facility, FacilityId, Inspection } from './src/records';
 import { addFacility, deleteDiary, deleteFacility, guestDiaryCounts, loadDiary, moveGuestDiary, photoFile, saveDiary, updateDiary } from './src/storage';
 import type { Diary } from './src/storage';
+import { localPhotoPreview } from './src/photo-files';
 import { cloud, restoreDiary, uploadDiary } from './src/cloud';
 import type { SocialProvider } from './src/cloud';
 import { signInWithSocialProvider } from './src/social-auth';
@@ -32,6 +33,19 @@ const palette = {
   ink: '#192620', muted: '#52615A', line: '#DCE4DE',
   green: '#224B3B', focus: '#397657', onDark: '#DEEFE1', mint: '#E1EEE2',
   dark: '#193E31', warning: '#A13127',
+};
+
+const Alert: Pick<typeof NativeAlert, 'alert'> = Platform.OS !== 'web' ? NativeAlert : {
+  alert(title, message, buttons) {
+    const prompt = [title, message].filter(Boolean).join('\n\n');
+    if (!buttons?.length) {
+      window.alert(prompt);
+      return;
+    }
+    const action = buttons.find((button) => button.style !== 'cancel');
+    const confirmed = window.confirm(prompt);
+    (confirmed ? action : buttons.find((button) => button.style === 'cancel'))?.onPress?.();
+  },
 };
 
 type RepairTarget = { buildingId: string; unitId: string; repairId: string };
@@ -237,6 +251,32 @@ function Photo({ uri, description }: { uri: string; description: string }) {
   );
 }
 
+function SavedPhoto({ ownerId, name, description, thumbnail = false }: {
+  ownerId: string | null; name: string; description: string; thumbnail?: boolean;
+}) {
+  const [preview, setPreview] = useState<{ name: string; ownerId: string | null; uri: string | null }>();
+  useEffect(() => {
+    let cancelled = false;
+    let dispose: (() => void) | undefined;
+    void localPhotoPreview(photoFile(ownerId, name)).then((photo) => {
+      if (cancelled) {
+        photo.dispose();
+        return;
+      }
+      dispose = photo.dispose;
+      setPreview({ ownerId, name, uri: photo.uri });
+    }, () => {
+      if (!cancelled) setPreview({ ownerId, name, uri: null });
+    });
+    return () => { cancelled = true; dispose?.(); };
+  }, [ownerId, name]);
+
+  if (preview?.ownerId !== ownerId || preview.name !== name) return <ActivityIndicator color={palette.green} />;
+  if (!preview.uri) return <Text style={styles.muted}>사진을 열 수 없어요.</Text>;
+  if (thumbnail) return <Image accessible accessibilityLabel={description} source={{ uri: preview.uri }} style={styles.thumbnail} />;
+  return <Photo key={preview.uri} uri={preview.uri} description={description} />;
+}
+
 function photosFromAssets(assets: ImagePicker.ImagePickerAsset[]) {
   return assets.map((asset) => {
     const extension = asset.uri.split(/[?#]/)[0]?.match(/\.(jpg|jpeg|png|webp|heic|heif|gif|avif|bmp)$/i)?.[1];
@@ -247,14 +287,14 @@ function photosFromAssets(assets: ImagePicker.ImagePickerAsset[]) {
 }
 
 async function pickPhotos(source: 'camera' | 'library', limit?: number) {
-  if (source === 'camera' && !(await ImagePicker.requestCameraPermissionsAsync()).granted) {
+  if (source === 'camera' && Platform.OS !== 'web' && !(await ImagePicker.requestCameraPermissionsAsync()).granted) {
     throw new Error('설정에서 카메라 접근을 허용하거나 앨범의 사진을 추가해 주세요.');
   }
   const result = await (source === 'camera'
     ? ImagePicker.launchCameraAsync({ mediaTypes: ['images'], quality: 1 })
     : ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsMultipleSelection: true, selectionLimit: limit, quality: 1 }))
     .catch(() => { throw new Error('사진을 가져오지 못했어요. 다시 시도해 주세요.'); });
-  return result.canceled ? [] : photosFromAssets(result.assets);
+  return result.canceled ? [] : photosFromAssets(result.assets).slice(0, limit);
 }
 
 function RecordEditor({
@@ -267,7 +307,7 @@ function RecordEditor({
   const [draft, setDraft] = useState<Draft>(() => savedRecord ? {
     facilityId: savedRecord.facilityId, type: savedRecord.type, issueId: savedRecord.issueId,
     date: savedRecord.date, note: savedRecord.note, unchecked: savedRecord.unchecked,
-    photos: savedRecord.photoNames.map((savedName) => ({ savedName, uri: photoFile(ownerId, savedName).uri })),
+    photos: savedRecord.photoNames.map((savedName) => ({ savedName, uri: savedName })),
   } : createDraft(initialFacility, issueId));
   const [dirty, setDirty] = useState(false);
   const [reviewing, setReviewing] = useState(false);
@@ -434,13 +474,15 @@ function RecordEditor({
           <Text style={styles.title}>사진 {draft.photos.length}장</Text>
           {!reviewing && (
             <View style={styles.wrap}>
-              <Button title="카메라 촬영" secondary disabled={picking} onPress={() => void addPhoto('camera')} />
-              <Button title="앨범에서 추가" secondary disabled={picking} onPress={() => void addPhoto('library')} />
+              {Platform.OS !== 'web' && <Button title="카메라 촬영" secondary disabled={picking} onPress={() => void addPhoto('camera')} />}
+              <Button title={Platform.OS === 'web' ? '사진 파일 추가' : '앨범에서 추가'} secondary disabled={picking} onPress={() => void addPhoto('library')} />
             </View>
           )}
           {draft.photos.map((photo, index) => (
             <View key={photo.uri + '-' + index} style={styles.guide}>
-              <Photo uri={photo.uri} description={'기록 사진 ' + (index + 1)} />
+              {'savedName' in photo
+                ? <SavedPhoto ownerId={ownerId} name={photo.savedName} description={'기록 사진 ' + (index + 1)} />
+                : <Photo uri={photo.uri} description={'기록 사진 ' + (index + 1)} />}
               {!reviewing && <Button title={'사진 ' + (index + 1) + ' 제거'} secondary
                 onPress={() => update({ photos: draft.photos.filter((_, i) => i !== index) })} />}
             </View>
@@ -777,7 +819,7 @@ function CloudScreen({ account, diary, onDiary, onBack, backLabel, management = 
                 disabled={busy || !emailAddress || !password || (signingUp && (!confirmPassword || !signupRole))} onPress={submitCredentials} />
               <Button title={signingUp ? '로그인으로 돌아가기' : '회원가입'} secondary disabled={busy}
                 onPress={() => changeAuthMode(signingUp ? 'login' : 'signup')} />
-              <SocialAuthButtons disabled={busy || (signingUp && !signupRole)} onSelect={submitSocialCredentials} />
+              {Platform.OS !== 'web' && <SocialAuthButtons disabled={busy || (signingUp && !signupRole)} onSelect={submitSocialCredentials} />}
             </>
           )}
           {busy && <ActivityIndicator color={palette.green} />}
@@ -1144,7 +1186,15 @@ function OwnerUnit({ unit, data, busy, run, repairId }: { unit: Unit; data: Mana
       {!unit.tenant_id && !!code && <>
         <Text selectable style={styles.label}>{code}</Text>
         <Text style={styles.muted}>7일 동안 한 번 사용할 수 있어요.</Text>
-        <Button title="초대 코드 공유" secondary onPress={() => {
+        <Button title={Platform.OS === 'web' ? '초대 코드 복사' : '초대 코드 공유'} secondary onPress={() => {
+          if (Platform.OS === 'web') {
+            if (navigator.clipboard) {
+              void navigator.clipboard.writeText(code).catch(() => Alert.alert('위 코드를 선택해서 복사해 주세요.'));
+            } else {
+              Alert.alert('위 코드를 선택해서 복사해 주세요.');
+            }
+            return;
+          }
           void Share.share({ message: 'ROOMORY ' + unit.label + ' 호실 초대 코드\n' + code }).catch(() => {
             Alert.alert('초대 코드를 공유하지 못했어요.', '위 코드를 복사해 전달해 주세요.');
           });
@@ -1312,9 +1362,9 @@ function RepairForm({ unit, diary, busy, run }: { unit: Unit; diary: Diary } & M
         multiline style={styles.multiline} maxLength={1600} editable={!disabled} />
       <Text style={styles.label}>사진 첨부</Text>
       <View style={styles.wrap}>
-        <Button title="카메라로 찍기" secondary disabled={disabled || totalPhotos >= photoLimit}
-          onPress={() => void addPhoto('camera')} />
-        <Button title="앨범에서 추가" secondary disabled={disabled || totalPhotos >= photoLimit}
+        {Platform.OS !== 'web' && <Button title="카메라로 찍기" secondary disabled={disabled || totalPhotos >= photoLimit}
+          onPress={() => void addPhoto('camera')} />}
+        <Button title={Platform.OS === 'web' ? '사진 파일 추가' : '앨범에서 추가'} secondary disabled={disabled || totalPhotos >= photoLimit}
           onPress={() => void addPhoto('library')} />
       </View>
       {pickedPhotos.map((photo, index) => (
@@ -1338,8 +1388,7 @@ function RepairForm({ unit, diary, busy, run }: { unit: Unit; diary: Diary } & M
         </View>
         {record?.photoNames.map((name, index) => (
           <View key={name} style={styles.photoOption}>
-            <Image accessible accessibilityLabel={'점검 사진 ' + (index + 1)}
-              source={{ uri: photoFile(unit.tenant_id, name).uri }} style={styles.thumbnail} />
+            <SavedPhoto ownerId={unit.tenant_id} name={name} description={'점검 사진 ' + (index + 1)} thumbnail />
             <Chip title={'사진 ' + (index + 1) + (photos.includes(name) ? ' 공유 선택됨' : ' 공유')}
               selected={photos.includes(name)} disabled={disabled || (!photos.includes(name) && totalPhotos >= photoLimit)}
               onPress={() => setPhotos(selectedPhotos.includes(name)
@@ -1857,7 +1906,7 @@ function RoomorySession({ account, screen, setScreen }: {
               <View style={styles.panel}>
                 <Text style={styles.title}>사진 {record.photoNames.length}장</Text>
                 {record.photoNames.map((name, index) => (
-                  <Photo key={name} uri={photoFile(ownerId, name).uri} description={'기록 사진 ' + (index + 1)} />
+                  <SavedPhoto key={name} ownerId={ownerId} name={name} description={'기록 사진 ' + (index + 1)} />
                 ))}
               </View>
               {(record.type === 'issue' || record.issueId) && (

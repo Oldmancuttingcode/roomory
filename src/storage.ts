@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Directory, File, Paths } from 'expo-file-system';
+import { copyLocalPhoto, copyPickedPhoto, localPhoto, moveLocalPhoto, preparePhotos, readPhotoSize, removePhoto } from './photo-files';
 import { facilities, isCustomFacilityId, makeId, recordTypes, sameFacilityLabel, validateDraft } from './records';
 import type { CustomFacility, CustomFacilityId, Draft, Inspection } from './records';
 
@@ -8,13 +8,9 @@ export type Diary = { records: Inspection[]; customFacilities: CustomFacility[] 
 const emptyDiary = (): Diary => ({ records: [], customFacilities: [] });
 const fileNamePattern = /^[a-z0-9-]+\.(jpg|jpeg|png|webp|heic|heif|gif|avif|bmp)$/i;
 const storageKey = (ownerId: string | null) => ownerId === null ? guestKey : guestKey + '/' + ownerId;
-const directory = (ownerId: string | null) => ownerId === null
-  ? new Directory(Paths.document, 'roomory-photos')
-  : new Directory(Paths.document, 'roomory-account-photos', ownerId);
-
 export function photoFile(ownerId: string | null, fileName: string) {
   if (!fileNamePattern.test(fileName)) throw new Error('사진 파일명이 올바르지 않아요.');
-  return new File(directory(ownerId), fileName);
+  return localPhoto(ownerId, fileName);
 }
 
 export function validateInspections(records: unknown): Inspection[] {
@@ -167,18 +163,18 @@ export function deleteDiary(ownerId: string | null, original: Inspection) {
     const deleted: Inspection = { ...existing, updatedAt: version, deletedAt: version, note: '', unchecked: [], photoNames: [] };
     const next = diary.records.map((record) => record.id === existing.id ? deleted : record);
     await storeDiary(ownerId, { ...diary, records: next });
-    removeUnusedPhotos(ownerId, existing.photoNames, next);
+    await removeUnusedPhotos(ownerId, existing.photoNames, next);
     return activeRecords(next);
   });
 }
 
-function removeUnusedPhotos(ownerId: string | null, names: Iterable<string>, records: Inspection[]) {
+async function removeUnusedPhotos(ownerId: string | null, names: Iterable<string>, records: Inspection[]) {
   const retained = new Set(records.flatMap((record) => record.photoNames));
   for (const name of names) {
     if (retained.has(name)) continue;
     try {
       const file = photoFile(ownerId, name);
-      if (file.exists) file.delete();
+      await removePhoto(file);
     } catch {
       // The record change is committed even if an unused file remains.
     }
@@ -197,8 +193,7 @@ async function saveEntry(ownerId: string | null, draft: Draft, diary: Diary, exi
   const id = existing?.id ?? makeId();
   const photoPrefix = existing ? id + '-' + makeId() : id;
   const { photos, ...fields } = draft;
-  const folder = directory(ownerId);
-  const copied: File[] = [];
+  const copied: ReturnType<typeof localPhoto>[] = [];
   const entry: Inspection = {
     ...fields,
     id,
@@ -209,7 +204,7 @@ async function saveEntry(ownerId: string | null, draft: Draft, diary: Diary, exi
   };
 
   try {
-    if (photos.some((photo) => 'extension' in photo)) folder.create({ idempotent: true, intermediates: true });
+    if (photos.some((photo) => 'extension' in photo)) await preparePhotos(ownerId);
     for (const [index, photo] of photos.entries()) {
       if ('savedName' in photo) {
         if (!existing?.photoNames.includes(photo.savedName)) throw new Error('기존 사진을 찾을 수 없어요.');
@@ -219,17 +214,17 @@ async function saveEntry(ownerId: string | null, draft: Draft, diary: Diary, exi
       const fileName = photoPrefix + '-' + index + '.' + photo.extension;
       const destination = photoFile(ownerId, fileName);
       copied.push(destination);
-      await new File(photo.uri).copy(destination);
+      await copyPickedPhoto(photo.uri, destination);
       entry.photoNames.push(fileName);
     }
     const next = existing ? records.map((record) => record.id === id ? entry : record) : [...records, entry];
     await storeDiary(ownerId, { ...diary, records: next });
-    if (existing) removeUnusedPhotos(ownerId, existing.photoNames, next);
+    if (existing) await removeUnusedPhotos(ownerId, existing.photoNames, next);
     return entry;
   } catch (error) {
     for (const file of copied) {
       try {
-        if (file.exists) file.delete();
+        await removePhoto(file);
       } catch {
         // Keep the original failure available to the caller.
       }
@@ -238,7 +233,7 @@ async function saveEntry(ownerId: string | null, draft: Draft, diary: Diary, exi
   }
 }
 
-type FetchPhoto = (name: string, destination: File) => Promise<void>;
+type FetchPhoto = (name: string, destination: ReturnType<typeof localPhoto>) => Promise<void>;
 
 function shouldReplace(existing: Inspection, incoming: Inspection) {
   if (existing.deletedAt) return false;
@@ -273,28 +268,25 @@ async function mergeRecords(ownerId: string, incoming: Diary, fetchPhoto: FetchP
     }
   }
   const merged = checkFacilityReferences({ records: [...byId.values()], customFacilities: [...facilitiesById.values()] });
-  const folder = directory(ownerId);
-  if (photos.size) folder.create({ idempotent: true, intermediates: true });
+  if (photos.size) await preparePhotos(ownerId);
   for (const name of photos) {
     const destination = photoFile(ownerId, name);
-    if (destination.exists && destination.size > 0) continue;
+    if (await readPhotoSize(destination) > 0) continue;
     // Write outside the final path so an interrupted transfer can be retried.
-    const temporary = new File(folder, name + '.partial');
-    if (temporary.exists) temporary.delete();
+    const temporary = localPhoto(ownerId, name + '.partial');
+    await removePhoto(temporary);
     try {
       await fetchPhoto(name, temporary);
-      if (!temporary.exists || !temporary.size) throw new Error('사진 파일을 불러오지 못했어요. 다시 시도해 주세요.');
-      if (destination.exists) destination.delete();
-      temporary.move(destination);
+      if (!await readPhotoSize(temporary)) throw new Error('사진 파일을 불러오지 못했어요. 다시 시도해 주세요.');
+      await moveLocalPhoto(temporary, destination);
     } finally {
       // File.move may update the original File object's URI.
-      const leftover = new File(folder, name + '.partial');
-      if (leftover.exists) leftover.delete();
+      await removePhoto(localPhoto(ownerId, name + '.partial'));
     }
   }
   if (changed) {
     await storeDiary(ownerId, merged);
-    removeUnusedPhotos(ownerId, replacedPhotos, merged.records);
+    await removeUnusedPhotos(ownerId, replacedPhotos, merged.records);
   }
   return visibleDiary(merged);
 }
@@ -321,7 +313,7 @@ export function moveGuestDiary(ownerId: string) {
     for (const name of names) {
       const source = photoFile(null, name);
       const destination = photoFile(ownerId, name);
-      if (!source.size && !destination.size) {
+      if (!await readPhotoSize(source) && !await readPhotoSize(destination)) {
         throw new Error('기기 기록의 사진을 찾을 수 없어요. 시설 이력에서 사진을 확인해 주세요.');
       }
     }
@@ -330,13 +322,13 @@ export function moveGuestDiary(ownerId: string) {
       await AsyncStorage.setItem(guestKey, JSON.stringify({ ...guest, ownerId }));
     }
     const diary = await mergeRecords(ownerId, guest, async (name, destination) => {
-      await photoFile(null, name).copy(destination);
+      await copyLocalPhoto(photoFile(null, name), destination);
     });
     await AsyncStorage.removeItem(guestKey);
     for (const name of names) {
       try {
         const source = photoFile(null, name);
-        if (source.exists) source.delete();
+        await removePhoto(source);
       } catch {
         // The account copy is committed even if an unused device file remains.
       }

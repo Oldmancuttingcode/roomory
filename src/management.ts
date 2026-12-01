@@ -1,5 +1,5 @@
 import { cloud } from './cloud';
-import { File } from 'expo-file-system';
+import { pickedPhotoFile, readPhotoSize } from './photo-files';
 import { photoFile } from './storage';
 import type { FacilityId } from './records';
 import type { User } from '@supabase/supabase-js';
@@ -206,16 +206,27 @@ export async function sendRepair(input: {
   const ownerId = data.user.id;
   const pickedPhotos = input.pickedPhotos ?? [];
   if (input.photoNames.length + pickedPhotos.length > 12) throw new Error('사진은 최대 12장까지 첨부할 수 있어요.');
-  const files = [
-    ...input.photoNames.map((name) => ({ file: photoFile(ownerId, name), name, extension: name.split('.').pop()?.toLowerCase() ?? '' })),
-    ...pickedPhotos.map(({ uri, extension }) => ({ file: new File(uri), name: 'attachment.' + extension, extension })),
-  ].map(({ file, name, extension }) => {
-    if (!file.exists) throw new Error('선택한 사진을 기기에서 찾을 수 없어요. 사진을 다시 선택해 주세요.');
+  const candidates = [
+    ...input.photoNames.map((name) => ({
+      name, extension: name.split('.').pop()?.toLowerCase() ?? '',
+      open: async () => {
+        const file = photoFile(ownerId, name);
+        return { size: await readPhotoSize(file), arrayBuffer: () => file.arrayBuffer() };
+      },
+    })),
+    ...pickedPhotos.map(({ uri, extension }) => ({
+      name: 'attachment.' + extension, extension, open: () => pickedPhotoFile(uri),
+    })),
+  ];
+  const files = [];
+  for (const { name, extension, open } of candidates) {
+    const file = await open().catch(() => null);
+    if (!file?.size) throw new Error('선택한 사진을 기기에서 찾을 수 없어요. 사진을 다시 선택해 주세요.');
     if (!Object.hasOwn(mimeTypes, extension) || file.size > 20 * 1024 * 1024) {
       throw new Error('선택한 사진의 파일 형식과 크기(20MB 이하)를 확인해 주세요.');
     }
-    return { file, name, mime: mimeTypes[extension] };
-  });
+    files.push({ file, name, mime: mimeTypes[extension] });
+  }
   const bucket = db.storage.from(bucketName);
   const photos: string[] = [];
   for (const [index, { file, name, mime }] of files.entries()) {

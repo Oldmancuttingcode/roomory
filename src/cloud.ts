@@ -2,7 +2,8 @@ import 'react-native-url-polyfill/auto';
 import './auth-crypto';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createClient, processLock } from '@supabase/supabase-js';
-import { File } from 'expo-file-system';
+import { Platform } from 'react-native';
+import { downloadPhoto, readPhotoSize } from './photo-files';
 import type { CustomFacility, Inspection } from './records';
 import { loadDiaryForBackup, mergeDiary, photoFile, validateCustomFacilities, validateInspections } from './storage';
 
@@ -15,7 +16,8 @@ export const cloud = url?.startsWith('https://') && key?.startsWith('sb_publisha
   ? createClient(url, key, {
       auth: {
         storage: AsyncStorage, autoRefreshToken: true, persistSession: true,
-        detectSessionInUrl: false, flowType: 'pkce', lock: processLock,
+        detectSessionInUrl: false, flowType: 'pkce',
+        ...(Platform.OS === 'web' ? {} : { lock: processLock }),
       },
     })
   : null;
@@ -53,11 +55,11 @@ export async function uploadDiary(ownerId: string) {
   const facilityCounts = { facilityCount, deletedFacilityCount: deletedFacilityIds.length };
 
   const requestedPhotos = [...new Set(records.flatMap((record) => record.photoNames))];
-  const photos = requestedPhotos.map((name) => {
+  const photos = await Promise.all(requestedPhotos.map(async (name) => {
     const file = photoFile(ownerId, name);
-    if (!file.size) throw new Error('기기에서 열 수 없는 사진이 있어요. 시설 이력에서 사진을 확인해 주세요.');
+    if (!await readPhotoSize(file)) throw new Error('기기에서 열 수 없는 사진이 있어요. 시설 이력에서 사진을 확인해 주세요.');
     return { name, file };
-  });
+  }));
   if (customFacilities.length) {
     const { error } = await db.from(facilityTable).upsert(
       customFacilities.map(({ id, space, name, deleted }) => ({ id, space, name, is_deleted: !!deleted, owner_id: ownerId })),
@@ -150,7 +152,7 @@ export async function restoreDiary(ownerId: string) {
     const { data, error } = await bucket.createSignedUrl(ownerId + '/' + name, 120);
     if (error || !data) throw new Error('서버에서 사진을 찾을 수 없어요. 연결과 백업 기록을 확인해 주세요.');
     try {
-      await File.downloadFileAsync(data.signedUrl, destination);
+      await downloadPhoto(data.signedUrl, destination);
     } catch {
       throw new Error('사진을 내려받지 못했어요. 연결을 확인하고 다시 시도해 주세요.');
     }
