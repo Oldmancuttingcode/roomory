@@ -107,7 +107,7 @@ begin
   end if;
   if to_regclass('public.roomory_repairs') is not null and not exists (
     select 1 from pg_catalog.pg_constraint where conrelid = to_regclass('public.roomory_repairs')
-      and conname = 'roomory_repairs_builtin_facility_check'
+      and conname in ('roomory_repairs_builtin_facility_check', 'roomory_repairs_facility_label_check')
   ) then
     alter table public.roomory_repairs drop constraint if exists roomory_repairs_facility_id_check;
     alter table public.roomory_repairs add constraint roomory_repairs_builtin_facility_check

@@ -1,6 +1,7 @@
 import { cloud } from './cloud';
+import { File } from 'expo-file-system';
 import { photoFile } from './storage';
-import type { BuiltInFacilityId } from './records';
+import type { FacilityId } from './records';
 import type { User } from '@supabase/supabase-js';
 
 export const accountRoleLabels = { owner: '임대인', tenant: '임차인' } as const;
@@ -14,11 +15,11 @@ export type Unit = { id: string; building_id: string; label: string; tenant_id: 
 export type UnitManagement = { unit_id: string; status: UnitStatus; note: string; updated_at: string };
 export type Notice = { id: string; building_id: string; title: string; body: string; created_at: string };
 export type Repair = {
-  id: string; unit_id: string; tenant_id: string; facility_id: BuiltInFacilityId; description: string;
+  id: string; unit_id: string; tenant_id: string; facility_id: FacilityId; facility_label: string | null; description: string;
   photos: string[]; status: RepairStatus; visit_at: string | null; action_note: string; created_at: string;
 };
 
-const repairColumns = 'id,unit_id,tenant_id,facility_id,description,photos,status,visit_at,action_note,created_at';
+const repairColumns = 'id,unit_id,tenant_id,facility_id,facility_label,description,photos,status,visit_at,action_note,created_at';
 
 function client() {
   if (!cloud) throw new Error('Supabase 연결을 확인해 주세요.');
@@ -46,24 +47,28 @@ export async function saveAccountRole(userId: string, role: AccountRole) {
   check(error, '계정 유형을 저장하지 못했어요. 다시 시도해 주세요.');
 }
 
-export async function loadManagement() {
+export async function loadManagement(repairId?: string) {
   const db = client();
-  const [me, buildings, units, management, notices, repairs] = await Promise.all([
+  const [me, buildings, units, management, notices, repairs, target] = await Promise.all([
     db.auth.getUser(),
     db.from('roomory_buildings').select('id,owner_id,name').order('name'),
     db.from('roomory_units').select('id,building_id,label,tenant_id').order('label'),
     db.from('roomory_unit_management').select('unit_id,status,note,updated_at'),
     db.from('roomory_notices').select('id,building_id,title,body,created_at').order('created_at', { ascending: false }),
     db.from('roomory_repairs').select(repairColumns).order('created_at', { ascending: false }),
+    repairId ? db.from('roomory_repairs').select(repairColumns).eq('id', repairId).maybeSingle() : { data: null, error: null },
   ]);
   if (me.error || !me.data.user) throw new Error('룸모리 계정으로 다시 로그인해 주세요.');
-  check(buildings.error ?? units.error ?? management.error ?? notices.error ?? repairs.error, '공동 관리 정보를 불러오지 못했어요. 연결을 확인하고 새로고침해 주세요.');
+  check(buildings.error ?? units.error ?? management.error ?? notices.error ?? repairs.error ?? target.error,
+    '공동 관리 정보를 불러오지 못했어요. 연결을 확인하고 새로고침해 주세요.');
+  const visibleRepairs = (repairs.data ?? []) as Repair[];
+  if (target.data && !visibleRepairs.some((repair) => repair.id === target.data?.id)) visibleRepairs.push(target.data as Repair);
   return {
     userId: me.data.user.id,
     accountRole: getAccountRole(me.data.user),
     buildings: (buildings.data ?? []) as Building[], units: (units.data ?? []) as Unit[],
     management: (management.data ?? []) as UnitManagement[], notices: (notices.data ?? []) as Notice[],
-    repairs: (repairs.data ?? []) as Repair[],
+    repairs: visibleRepairs,
   };
 }
 
@@ -82,6 +87,18 @@ export async function loadOwnerHistoryDirectory(ownerId: string) {
 
 export type OwnerHistoryDirectory = Awaited<ReturnType<typeof loadOwnerHistoryDirectory>>;
 export type RepairHistoryCursor = Pick<Repair, 'created_at' | 'id'>;
+export type OwnerPendingRepair = Pick<Repair, 'id' | 'unit_id' | 'facility_id' | 'facility_label' | 'description' | 'status'> & {
+  unit: { label: string; building: { id: string; name: string } };
+};
+
+export async function loadOwnerPendingRepairs(ownerId: string) {
+  const { data, error } = await client().from('roomory_repairs')
+    .select('id,unit_id,facility_id,facility_label,description,status,unit:roomory_units!inner(label,building:roomory_buildings!inner(id,name))')
+    .eq('unit.building.owner_id', ownerId).in('status', ['received', 'in_progress'])
+    .order('created_at', { ascending: false }).order('id', { ascending: false }).limit(5);
+  check(error, '수리 요청을 불러오지 못했어요.');
+  return (data ?? []) as unknown as OwnerPendingRepair[];
+}
 
 export async function loadUnitRepairHistory(unitId: string, after?: RepairHistoryCursor) {
   const pageSize = 20;
@@ -180,19 +197,29 @@ export function requestId() {
 }
 
 export async function sendRepair(input: {
-  id: string; unit: Unit; facilityId: BuiltInFacilityId; description: string; photoNames: string[];
+  id: string; unit: Unit; facilityId: FacilityId; facilityLabel?: string; description: string; photoNames: string[];
+  pickedPhotos?: { uri: string; extension: string }[];
 }) {
   const db = client();
   const { data, error } = await db.auth.getUser();
   if (error || !data.user || input.unit.tenant_id !== data.user.id) throw new Error('연결된 임차인 계정으로 다시 로그인해 주세요.');
+  const ownerId = data.user.id;
+  const pickedPhotos = input.pickedPhotos ?? [];
+  if (input.photoNames.length + pickedPhotos.length > 12) throw new Error('사진은 최대 12장까지 첨부할 수 있어요.');
+  const files = [
+    ...input.photoNames.map((name) => ({ file: photoFile(ownerId, name), name, extension: name.split('.').pop()?.toLowerCase() ?? '' })),
+    ...pickedPhotos.map(({ uri, extension }) => ({ file: new File(uri), name: 'attachment.' + extension, extension })),
+  ].map(({ file, name, extension }) => {
+    if (!file.exists) throw new Error('선택한 사진을 기기에서 찾을 수 없어요. 사진을 다시 선택해 주세요.');
+    if (!Object.hasOwn(mimeTypes, extension) || file.size > 20 * 1024 * 1024) {
+      throw new Error('선택한 사진의 파일 형식과 크기(20MB 이하)를 확인해 주세요.');
+    }
+    return { file, name, mime: mimeTypes[extension] };
+  });
   const bucket = db.storage.from(bucketName);
   const photos: string[] = [];
-  for (const [index, name] of input.photoNames.entries()) {
-    const mime = mimeTypes[name.split('.').pop()?.toLowerCase() ?? ''];
-    const file = photoFile(data.user.id, name);
-    if (!file.exists) throw new Error('선택한 사진을 기기에서 찾을 수 없어요. 시설 이력에서 사진을 확인해 주세요.');
-    if (!mime || file.size > 20 * 1024 * 1024) throw new Error('선택한 사진의 파일 형식과 크기(20MB 이하)를 확인해 주세요.');
-    const path = [data.user.id, input.id, index + '-' + name].join('/');
+  for (const [index, { file, name, mime }] of files.entries()) {
+    const path = [ownerId, input.id, index + '-' + name].join('/');
     const bytes = await file.arrayBuffer().catch(() => {
       throw new Error('선택한 사진을 읽지 못했어요. 사진을 확인하고 다시 전송해 주세요.');
     });
@@ -203,14 +230,15 @@ export async function sendRepair(input: {
     }
     photos.push(path);
   }
+  const facilityLabel = input.facilityLabel ?? null;
   const { error: insertError } = await db.from('roomory_repairs').insert({
-    id: input.id, unit_id: input.unit.id, facility_id: input.facilityId, description: input.description, photos,
+    id: input.id, unit_id: input.unit.id, facility_id: input.facilityId, facility_label: facilityLabel, description: input.description, photos,
   });
   if (insertError) {
     const { data: existing } = await db.from('roomory_repairs')
-      .select('tenant_id,unit_id,facility_id,description,photos').eq('id', input.id).maybeSingle();
+      .select('tenant_id,unit_id,facility_id,facility_label,description,photos').eq('id', input.id).maybeSingle();
     if (existing?.tenant_id === data.user.id && existing.unit_id === input.unit.id
-      && existing.facility_id === input.facilityId && existing.description === input.description
+      && existing.facility_id === input.facilityId && existing.facility_label === facilityLabel && existing.description === input.description
       && existing.photos.length === photos.length && photos.every((path, index) => path === existing.photos[index])) return;
   }
   if (insertError?.code === 'RM008') throw new Error('이 호실 연결이 종료됐어요. 새로고침해 주세요.');

@@ -14,7 +14,7 @@ import type { User } from '@supabase/supabase-js';
 import {
   builtInFacilityIds, createDraft, facilities, facilityCatalog, isCustomFacilityId, recordTypes, standardTypes, timeline, validateDraft,
 } from './src/records';
-import type { BuiltInFacilityId, CustomFacility, Draft, DraftPhoto, Facility, FacilityId, Inspection } from './src/records';
+import type { BuiltInFacilityId, CustomFacility, Draft, Facility, FacilityId, Inspection } from './src/records';
 import { addFacility, deleteDiary, deleteFacility, guestDiaryCounts, loadDiary, moveGuestDiary, photoFile, saveDiary, updateDiary } from './src/storage';
 import type { Diary } from './src/storage';
 import { cloud, restoreDiary, uploadDiary } from './src/cloud';
@@ -22,10 +22,10 @@ import type { SocialProvider } from './src/cloud';
 import { signInWithSocialProvider } from './src/social-auth';
 import {
   acceptInvite, accountRoleLabels, addBuilding, addUnit, changeRepair, createInvite, endTenancy, getAccountRole,
-  loadManagement, loadOwnerHistoryDirectory, loadUnitRepairHistory, previousManagementRoles, publishNotice, repairStatuses,
+  loadManagement, loadOwnerHistoryDirectory, loadOwnerPendingRepairs, loadUnitRepairHistory, previousManagementRoles, publishNotice, repairStatuses,
   requestId, saveAccountRole, saveUnit, sendRepair, unitStatuses, viewRepairPhoto,
 } from './src/management';
-import type { AccountRole, ManagementData, Notice, OwnerHistoryDirectory, Repair, RepairHistoryCursor, Unit, UnitStatus } from './src/management';
+import type { AccountRole, ManagementData, Notice, OwnerHistoryDirectory, OwnerPendingRepair, Repair, RepairHistoryCursor, Unit, UnitStatus } from './src/management';
 
 const palette = {
   canvas: '#F2F5F2', paper: '#FFFFFF', pearl: '#F8FAF8',
@@ -34,7 +34,8 @@ const palette = {
   dark: '#193E31', warning: '#A13127',
 };
 
-type TabScreen = { name: 'home' | 'archive' | 'management'; facilityId?: FacilityId; personalArchive?: boolean };
+type RepairTarget = { buildingId: string; unitId: string; repairId: string };
+type TabScreen = { name: 'home' | 'archive' | 'management'; facilityId?: FacilityId; personalArchive?: boolean; repairTarget?: RepairTarget };
 type Screen = TabScreen
   | { name: 'cloud'; from: TabScreen }
   | { name: 'facility'; from: TabScreen }
@@ -236,13 +237,24 @@ function Photo({ uri, description }: { uri: string; description: string }) {
   );
 }
 
-function photosFromAssets(assets: ImagePicker.ImagePickerAsset[]): DraftPhoto[] {
+function photosFromAssets(assets: ImagePicker.ImagePickerAsset[]) {
   return assets.map((asset) => {
     const extension = asset.uri.split(/[?#]/)[0]?.match(/\.(jpg|jpeg|png|webp|heic|heif|gif|avif|bmp)$/i)?.[1];
     const mimeExtension = asset.mimeType?.match(/^image\/(jpeg|png|webp|heic|heif|gif|avif|bmp)$/i)?.[1];
     const nameExtension = asset.fileName?.match(/\.(jpg|jpeg|png|webp|heic|heif|gif|avif|bmp)$/i)?.[1];
     return { uri: asset.uri, extension: (extension ?? mimeExtension ?? nameExtension ?? 'jpg').toLowerCase() };
   });
+}
+
+async function pickPhotos(source: 'camera' | 'library', limit?: number) {
+  if (source === 'camera' && !(await ImagePicker.requestCameraPermissionsAsync()).granted) {
+    throw new Error('설정에서 카메라 접근을 허용하거나 앨범의 사진을 추가해 주세요.');
+  }
+  const result = await (source === 'camera'
+    ? ImagePicker.launchCameraAsync({ mediaTypes: ['images'], quality: 1 })
+    : ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsMultipleSelection: true, selectionLimit: limit, quality: 1 }))
+    .catch(() => { throw new Error('사진을 가져오지 못했어요. 다시 시도해 주세요.'); });
+  return result.canceled ? [] : photosFromAssets(result.assets);
 }
 
 function RecordEditor({
@@ -302,23 +314,13 @@ function RecordEditor({
     setPicking(true);
     setError(undefined);
     try {
-      if (source === 'camera') {
-        const permission = await ImagePicker.requestCameraPermissionsAsync();
-        if (!permission.granted) {
-          setError('설정에서 카메라 접근을 허용하거나 앨범의 사진을 추가해 주세요.');
-          return;
-        }
-      }
-      const result = source === 'camera'
-        ? await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], quality: 1 })
-        : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsMultipleSelection: true, quality: 1 });
-      if (!result.canceled) {
-        const additions = photosFromAssets(result.assets);
+      const additions = await pickPhotos(source);
+      if (additions.length) {
         setDirty(true);
         setDraft((current) => ({ ...current, photos: [...current.photos, ...additions] }));
       }
-    } catch {
-      setError('사진을 가져오지 못했어요. 다시 시도해 주세요.');
+    } catch (error) {
+      setError(error instanceof Error ? error.message : '사진을 가져오지 못했어요. 다시 시도해 주세요.');
     } finally {
       setPicking(false);
       pickerLock.current = false;
@@ -546,20 +548,23 @@ function RootHeader({ onAccount, keyboardVisible }: { onAccount: () => void; key
   );
 }
 
-function TabBar({ selected, onTab, onHeight }: {
-  selected: TabScreen['name']; onTab: (name: TabScreen['name']) => void; onHeight: (height: number) => void;
+function TabBar({ selected, homeLabel, onTab, onHeight }: {
+  selected: TabScreen['name']; homeLabel: string; onTab: (name: TabScreen['name']) => void; onHeight: (height: number) => void;
 }) {
   return (
     <View pointerEvents="box-none" style={styles.tabPosition}>
       <View accessibilityRole="tablist" style={styles.tabBar} onLayout={(event) => onHeight(event.nativeEvent.layout.height)}>
         <GlassBackground />
-        {tabs.map(({ name, label }) => (
-          <Control key={name} accessibilityRole="tab" accessibilityLabel={label} accessibilityState={{ selected: selected === name }}
-            onPress={() => onTab(name)} style={[styles.tab, selected === name && styles.tabSelected]}>
-            <Icon name={name} size={22} color={selected === name ? palette.green : palette.muted} />
-            <Text style={[styles.tabLabel, selected === name && styles.tabLabelSelected]}>{label}</Text>
-          </Control>
-        ))}
+        {tabs.map(({ name, label: defaultLabel }) => {
+          const label = name === 'home' ? homeLabel : defaultLabel;
+          return (
+            <Control key={name} accessibilityRole="tab" accessibilityLabel={label} accessibilityState={{ selected: selected === name }}
+              onPress={() => onTab(name)} style={[styles.tab, selected === name && styles.tabSelected]}>
+              <Icon name={name} size={22} color={selected === name ? palette.green : palette.muted} />
+              <Text style={[styles.tabLabel, selected === name && styles.tabLabelSelected]}>{label}</Text>
+            </Control>
+          );
+        })}
       </View>
     </View>
   );
@@ -578,9 +583,9 @@ function RecordRow({ item, facility, onPress }: { item: Inspection; facility: Fa
   );
 }
 
-function CloudScreen({ account, diary, onDiary, onBack, backLabel, management = false, tabClearance }: {
+function CloudScreen({ account, diary, onDiary, onBack, backLabel, management = false, tabClearance, repairTarget }: {
   account: User | null; diary: Diary; onDiary: (diary: Diary) => void;
-  onBack: () => void; backLabel?: string; management?: boolean; tabClearance?: number;
+  onBack: () => void; backLabel?: string; management?: boolean; tabClearance?: number; repairTarget?: RepairTarget;
 }) {
   const { records, customFacilities } = diary;
   const client = cloud;
@@ -778,7 +783,7 @@ function CloudScreen({ account, diary, onDiary, onBack, backLabel, management = 
           {busy && <ActivityIndicator color={palette.green} />}
           {!!message && <Text accessibilityRole="alert" style={styles.body}>{message}</Text>}
         </View>}
-        {management && account && <ManagementHub account={account} records={records} />}
+        {management && account && <ManagementHub account={account} diary={diary} repairTarget={repairTarget} />}
       </FormScrollView>
     </>
   );
@@ -813,8 +818,82 @@ function activeRepair(repair: Repair) {
   return repair.status === 'received' || repair.status === 'in_progress';
 }
 
-function ManagementHub({ account, records }: { account: User; records: Inspection[] }) {
-  const [legacyRole, setLegacyRole] = useState<AccountRole>();
+function repairFacilityName({ facility_id, facility_label }: Pick<Repair, 'facility_id' | 'facility_label'>) {
+  return isCustomFacilityId(facility_id) ? facility_label ?? '직접 추가한 시설' : facilities[facility_id].name;
+}
+
+function OwnerHomeRepairs({ ownerId, onOpen }: { ownerId: string; onOpen: (target: RepairTarget) => void }) {
+  const [repairs, setRepairs] = useState<OwnerPendingRepair[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [refresh, setRefresh] = useState(0);
+
+  useEffect(() => {
+    let live = true;
+    let inFlight = false;
+    async function load() {
+      if (inFlight) return;
+      inFlight = true;
+      setLoading(true);
+      try {
+        const pending = await loadOwnerPendingRepairs(ownerId);
+        if (live) {
+          setRepairs(pending);
+          setError('');
+        }
+      } catch (failure) {
+        if (live) setError(failure instanceof Error ? failure.message : '수리 요청을 불러오지 못했어요.');
+      } finally {
+        inFlight = false;
+        if (live) setLoading(false);
+      }
+    }
+    void load();
+    const connection = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void load();
+    });
+    const timer = setInterval(() => {
+      if (AppState.currentState === 'active') void load();
+    }, 30_000);
+    return () => {
+      live = false;
+      connection.remove();
+      clearInterval(timer);
+    };
+  }, [ownerId, refresh]);
+
+  return (
+    <View style={styles.homeSection}>
+      <View style={styles.sectionHeadingRow}>
+        <Text accessibilityRole="header" style={styles.sectionTitle}>진행 중인 수리 요청</Text>
+        <Control accessibilityLabel="수리 요청 새로고침" accessibilityState={{ disabled: loading }}
+          disabled={loading} onPress={() => setRefresh((current) => current + 1)} style={styles.refreshButton}>
+          {loading ? <ActivityIndicator color={palette.green} /> : <Icon name="refresh" size={20} />}
+        </Control>
+      </View>
+      <View style={styles.panel}>
+        {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
+        {!loading && !error && !repairs.length && <Text style={styles.muted}>진행 중인 수리 요청이 없어요.</Text>}
+        {repairs.map((repair) => (
+          <Control key={repair.id} style={styles.recordRow} onPress={() => onOpen({
+            buildingId: repair.unit.building.id, unitId: repair.unit_id, repairId: repair.id,
+          })}>
+            <View style={styles.rowText}>
+              <Text style={styles.muted}>{repair.unit.building.name} · {repair.unit.label}</Text>
+              <Text style={styles.label}>{repairFacilityName(repair)}</Text>
+              <Text style={styles.muted} numberOfLines={2}>{repair.description}</Text>
+            </View>
+            <Text style={[styles.statusBadge, styles.pendingBadge]}>{repairStatuses[repair.status]}</Text>
+            <Icon name="next" size={15} color={palette.muted} />
+          </Control>
+        ))}
+      </View>
+    </View>
+  );
+}
+
+function ManagementHub({ account, diary, repairTarget }: { account: User; diary: Diary; repairTarget?: RepairTarget }) {
+  const [legacyRole, setLegacyRole] = useState<AccountRole | undefined>(repairTarget ? 'owner' : undefined);
   const [choosingLegacyRole, setChoosingLegacyRole] = useState(false);
   const [roleChoice, setRoleChoice] = useState<AccountRole>();
   const [data, setData] = useState<ManagementData>();
@@ -829,7 +908,7 @@ function ManagementHub({ account, records }: { account: User; records: Inspectio
 
   useEffect(() => {
     let live = true;
-    void loadManagement().then((next) => {
+    void loadManagement(repairTarget?.repairId).then((next) => {
       if (live) setData(next);
     }).catch((error: Error) => {
       if (live) setResult({ message: error.message, failed: true });
@@ -837,7 +916,7 @@ function ManagementHub({ account, records }: { account: User; records: Inspectio
       if (live) setBusy(false);
     });
     return () => { live = false; };
-  }, []);
+  }, [repairTarget?.repairId]);
 
   const run: ManagementActions['run'] = (action, success = '', feedback = setResult) => {
     if (lock.current) return;
@@ -852,7 +931,7 @@ function ManagementHub({ account, records }: { account: User; records: Inspectio
           await action();
           saved = true;
         }
-        setData(await loadManagement());
+        setData(await loadManagement(repairTarget?.repairId));
         feedback({ message: success, failed: false });
       } catch (error) {
         const message = saved
@@ -899,8 +978,8 @@ function ManagementHub({ account, records }: { account: User; records: Inspectio
             setRoleChoice(role);
             setChoosingLegacyRole(true);
           }} />}
-          {role === 'owner' ? <OwnerManagement data={data} busy={busy} run={run} />
-            : <TenantManagement data={data} records={records} busy={busy} run={run} />}
+          {role === 'owner' ? <OwnerManagement data={data} busy={busy} run={run} repairTarget={repairTarget} />
+            : <TenantManagement data={data} diary={diary} busy={busy} run={run} />}
         </>
       )}
     </>
@@ -923,9 +1002,9 @@ function NoticeList({ notices }: { notices: Notice[] }) {
   );
 }
 
-function OwnerManagement({ data, busy, run }: { data: ManagementData } & ManagementActions) {
+function OwnerManagement({ data, busy, run, repairTarget }: { data: ManagementData; repairTarget?: RepairTarget } & ManagementActions) {
   const [buildingName, setBuildingName] = useState('');
-  const [buildingId, setBuildingId] = useState('');
+  const [buildingId, setBuildingId] = useState(repairTarget?.buildingId ?? '');
   const [addingBuilding, setAddingBuilding] = useState(false);
   const buildings = data.buildings.filter((building) => building.owner_id === data.userId);
   const building = buildings.find((item) => item.id === buildingId) ?? buildings[0];
@@ -959,16 +1038,19 @@ function OwnerManagement({ data, busy, run }: { data: ManagementData } & Managem
           {buildings.map((item) => <Chip key={item.id} title={item.name}
             selected={building.id === item.id} disabled={busy} onPress={() => setBuildingId(item.id)} />)}
         </View>}
-        <OwnerBuilding key={building.id} buildingId={building.id} data={data} busy={busy} run={run} />
+        <OwnerBuilding key={building.id} buildingId={building.id} data={data} busy={busy} run={run}
+          repairTarget={repairTarget?.buildingId === building.id ? repairTarget : undefined} />
       </>}
     </>
   );
 }
 
-function OwnerBuilding({ buildingId, data, busy, run }: { buildingId: string; data: ManagementData } & ManagementActions) {
+function OwnerBuilding({ buildingId, data, busy, run, repairTarget }: {
+  buildingId: string; data: ManagementData; repairTarget?: RepairTarget;
+} & ManagementActions) {
   const [view, setView] = useState<'units' | 'notices'>('units');
   const [unitLabel, setUnitLabel] = useState('');
-  const [unitId, setUnitId] = useState('');
+  const [unitId, setUnitId] = useState(repairTarget?.unitId ?? '');
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
   const [noticeResult, setNoticeResult] = useState<ManagementResult>();
@@ -1005,7 +1087,8 @@ function OwnerBuilding({ buildingId, data, busy, run }: { buildingId: string; da
               selected={unit?.id === item.id} disabled={busy} onPress={() => setUnitId(item.id)} />;
           })}
         </View>}
-        {unit && <OwnerUnit key={unit.id} unit={unit} data={data} busy={busy} run={run} />}
+        {unit && <OwnerUnit key={unit.id} unit={unit} data={data} busy={busy} run={run}
+          repairId={repairTarget?.unitId === unit.id ? repairTarget.repairId : undefined} />}
         <View style={styles.panel}>
           <Text accessibilityRole="header" style={styles.title}>새 호실</Text>
           <Field accessibilityLabel="호실 이름" placeholder="예: 201호" value={unitLabel} onChangeText={setUnitLabel} maxLength={40} editable={!busy} />
@@ -1019,7 +1102,7 @@ function OwnerBuilding({ buildingId, data, busy, run }: { buildingId: string; da
   );
 }
 
-function OwnerUnit({ unit, data, busy, run }: { unit: Unit; data: ManagementData } & ManagementActions) {
+function OwnerUnit({ unit, data, busy, run, repairId }: { unit: Unit; data: ManagementData; repairId?: string } & ManagementActions) {
   const entry = data.management.find((item) => item.unit_id === unit.id);
   const [status, setStatus] = useState<UnitStatus>(entry?.status ?? 'normal');
   const [note, setNote] = useState(entry?.note ?? '');
@@ -1029,7 +1112,8 @@ function OwnerUnit({ unit, data, busy, run }: { unit: Unit; data: ManagementData
   const [repairResult, setRepairResult] = useState<ManagementResult>();
   const tenantId = unit.tenant_id;
   const repairs = data.repairs.filter((repair) => repair.unit_id === unit.id);
-  const pending = repairs.filter(activeRepair);
+  const pending = repairs.filter(activeRepair).sort((first, second) =>
+    Number(second.id === repairId) - Number(first.id === repairId));
   const completed = repairs.filter((repair) => !activeRepair(repair));
   useEffect(() => {
     setStatus(entry?.status ?? 'normal');
@@ -1092,7 +1176,7 @@ function OwnerUnit({ unit, data, busy, run }: { unit: Unit; data: ManagementData
   ];
 }
 
-function TenantManagement({ data, records, busy, run }: { data: ManagementData; records: Inspection[] } & ManagementActions) {
+function TenantManagement({ data, diary, busy, run }: { data: ManagementData; diary: Diary } & ManagementActions) {
   const [view, setView] = useState<'repairs' | 'notices'>('repairs');
   const [invite, setInvite] = useState('');
   const [inviteResult, setInviteResult] = useState<ManagementResult>();
@@ -1140,7 +1224,7 @@ function TenantManagement({ data, records, busy, run }: { data: ManagementData; 
               transitionFeedback={(result) => setRepairResult({ unitId: unit.id, result })} />
           </>
         )}
-        {unit && <RepairForm key={unit.id} unit={unit} records={records} busy={busy} run={run} />}
+        {unit && <RepairForm key={unit.id} unit={unit} diary={diary} busy={busy} run={run} />}
         <RepairHistoryGroup title="이전 호실 수리 이력" repairs={past} />
       </View>
       {!showRepairs && (building
@@ -1166,31 +1250,89 @@ function TenantManagement({ data, records, busy, run }: { data: ManagementData; 
   );
 }
 
-function RepairForm({ unit, records, busy, run }: { unit: Unit; records: Inspection[] } & ManagementActions) {
-  const [facilityId, setFacilityId] = useState<BuiltInFacilityId>('basin');
+function RepairForm({ unit, diary, busy, run }: { unit: Unit; diary: Diary } & ManagementActions) {
+  const [facilityId, setFacilityId] = useState<FacilityId>('basin');
   const [description, setDescription] = useState('');
   const [recordId, setRecordId] = useState('');
   const [photos, setPhotos] = useState<string[]>([]);
+  const [pickedPhotos, setPickedPhotos] = useState<Awaited<ReturnType<typeof pickPhotos>>>([]);
+  const [picking, setPicking] = useState(false);
+  const [photoError, setPhotoError] = useState('');
   const [result, setResult] = useState<ManagementResult>();
+  const pickerLock = useRef(false);
   const retry = useRef<{ key: string; id: string } | undefined>(undefined);
-  const available = timeline(records, facilityId).filter((item) => item.photoNames.length);
+  const customFacilities = diary.customFacilities.filter((facility) => !facility.deleted);
+  const custom = customFacilities.find((facility) => facility.id === facilityId);
+  const facilityLabel = custom ? custom.space + ' · ' + custom.name : undefined;
+  const facilityAvailable = !isCustomFacilityId(facilityId) || !!custom;
+  const available = facilityAvailable ? timeline(diary.records, facilityId).filter((item) => item.photoNames.length) : [];
   const record = available.find((item) => item.id === recordId);
+  const selectedPhotos = photos.filter((name) => record?.photoNames.includes(name));
+  const totalPhotos = selectedPhotos.length + pickedPhotos.length;
+  const photoLimit = 12;
+  const disabled = busy || picking;
+
+  async function addPhoto(source: 'camera' | 'library') {
+    if (busy || pickerLock.current || totalPhotos >= photoLimit) return;
+    pickerLock.current = true;
+    Keyboard.dismiss();
+    setPicking(true);
+    setPhotoError('');
+    try {
+      const remaining = photoLimit - totalPhotos;
+      const additions = await pickPhotos(source, remaining);
+      setPickedPhotos((current) => [...current, ...additions.slice(0, remaining)]);
+      if (additions.length > remaining) setPhotoError('사진은 최대 12장까지 첨부할 수 있어요.');
+    } catch (error) {
+      setPhotoError(error instanceof Error ? error.message : '사진을 가져오지 못했어요. 다시 시도해 주세요.');
+    } finally {
+      pickerLock.current = false;
+      setPicking(false);
+    }
+  }
+
+  function selectFacility(id: FacilityId) {
+    if (id === facilityId) return;
+    setFacilityId(id);
+    setRecordId('');
+    setPhotos([]);
+  }
 
   return (
     <View style={styles.panel}>
       <Text accessibilityRole="header" style={styles.title}>새 수리 요청</Text>
       <View style={styles.wrap}>
-        {builtInFacilityIds.map((id) => <Chip key={id} title={facilities[id].name} selected={facilityId === id} disabled={busy} onPress={() => {
-          setFacilityId(id); setRecordId(''); setPhotos([]);
-        }} />)}
+        {builtInFacilityIds.map((id) => <Chip key={id} title={facilities[id].name} selected={facilityId === id}
+          disabled={disabled} onPress={() => selectFacility(id)} />)}
+        {customFacilities.map(({ id, name, space }) => <Chip key={id} title={space + ' · ' + name}
+          selected={facilityId === id} disabled={disabled} onPress={() => selectFacility(id)} />)}
       </View>
+      {!facilityAvailable && <Text style={styles.muted}>선택한 시설이 삭제됐어요. 다른 시설을 선택해 주세요.</Text>}
       <Field accessibilityLabel="수리 요청 내용" placeholder="어떤 문제가 있나요?" value={description} onChangeText={setDescription}
-        multiline style={styles.multiline} maxLength={1600} editable={!busy} />
+        multiline style={styles.multiline} maxLength={1600} editable={!disabled} />
+      <Text style={styles.label}>사진 첨부</Text>
+      <View style={styles.wrap}>
+        <Button title="카메라로 찍기" secondary disabled={disabled || totalPhotos >= photoLimit}
+          onPress={() => void addPhoto('camera')} />
+        <Button title="앨범에서 추가" secondary disabled={disabled || totalPhotos >= photoLimit}
+          onPress={() => void addPhoto('library')} />
+      </View>
+      {pickedPhotos.map((photo, index) => (
+        <View key={index + ':' + photo.uri} style={styles.photoOption}>
+          <Image accessible accessibilityLabel={'첨부 사진 ' + (index + 1)}
+            source={{ uri: photo.uri }} style={styles.thumbnail} />
+          <Button title={'첨부 사진 ' + (index + 1) + ' 제거'} secondary disabled={disabled} onPress={() => {
+            setPickedPhotos((current) => current.filter((_, position) => position !== index));
+            setPhotoError('');
+          }} />
+        </View>
+      ))}
+      {!!photoError && <Text accessibilityRole="alert" style={styles.error}>{photoError}</Text>}
       {!!available.length && <>
         <Text style={styles.label}>첨부할 점검 사진 선택</Text>
         <View style={styles.wrap}>
           {available.map((item) => <Chip key={item.id} title={item.date + ' · ' + recordTypes[item.type]}
-            selected={recordId === item.id} disabled={busy} onPress={() => {
+            selected={recordId === item.id} disabled={disabled} onPress={() => {
               if (recordId !== item.id) { setRecordId(item.id); setPhotos([]); }
             }} />)}
         </View>
@@ -1199,22 +1341,29 @@ function RepairForm({ unit, records, busy, run }: { unit: Unit; records: Inspect
             <Image accessible accessibilityLabel={'점검 사진 ' + (index + 1)}
               source={{ uri: photoFile(unit.tenant_id, name).uri }} style={styles.thumbnail} />
             <Chip title={'사진 ' + (index + 1) + (photos.includes(name) ? ' 공유 선택됨' : ' 공유')}
-              selected={photos.includes(name)} disabled={busy} onPress={() => setPhotos((current) => current.includes(name)
-                ? current.filter((photo) => photo !== name) : current.length < 12 ? [...current, name] : current)} />
+              selected={photos.includes(name)} disabled={disabled || (!photos.includes(name) && totalPhotos >= photoLimit)}
+              onPress={() => setPhotos(selectedPhotos.includes(name)
+                ? selectedPhotos.filter((photo) => photo !== name) : [...selectedPhotos, name])} />
           </View>
         ))}
-        <Text style={styles.muted}>선택한 사진 {photos.length}장만 임대인에게 공유돼요. 최대 12장까지 첨부할 수 있어요.</Text>
       </>}
-      <Button title="임대인에게 수리 요청 보내기" disabled={busy || !description.trim()} onPress={() => run(async () => {
-        const details = description.trim();
-        const key = JSON.stringify([unit.id, facilityId, details, photos]);
-        if (retry.current?.key !== key) retry.current = { key, id: requestId() };
-        await sendRepair({ id: retry.current.id, unit, facilityId, description: details, photoNames: photos });
-        retry.current = undefined;
-        setDescription('');
-        setRecordId('');
-        setPhotos([]);
-      }, '임대인에게 수리 요청을 보냈어요.', setResult)} />
+      <Text style={styles.muted}>첨부 {totalPhotos} / {photoLimit}장 · 선택한 사진만 임대인에게 공유돼요.</Text>
+      <Button title="임대인에게 수리 요청 보내기" disabled={disabled || !facilityAvailable || !description.trim()} onPress={() => {
+        if (pickerLock.current) return;
+        run(async () => {
+          const details = description.trim();
+          const key = JSON.stringify([unit.id, facilityId, facilityLabel, details, selectedPhotos, pickedPhotos]);
+          if (retry.current?.key !== key) retry.current = { key, id: requestId() };
+          await sendRepair({ id: retry.current.id, unit, facilityId, facilityLabel, description: details,
+            photoNames: selectedPhotos, pickedPhotos });
+          retry.current = undefined;
+          setDescription('');
+          setRecordId('');
+          setPhotos([]);
+          setPickedPhotos([]);
+          setPhotoError('');
+        }, '임대인에게 수리 요청을 보냈어요.', setResult);
+      }} />
       <ManagementMessage result={result} />
     </View>
   );
@@ -1262,7 +1411,7 @@ function RepairCard({ repair, owner = false, readOnly = false, busy = false, run
   return (
     <View style={styles.panel}>
       <View style={styles.repairTitleRow}>
-        <Text accessibilityRole="header" style={[styles.title, styles.rowText]}>{facilities[repair.facility_id].name} 수리</Text>
+        <Text accessibilityRole="header" style={[styles.title, styles.rowText]}>{repairFacilityName(repair)} 수리</Text>
         <Text style={[styles.statusBadge, activeRepair(repair) && styles.pendingBadge]}>{repairStatuses[repair.status]}</Text>
       </View>
       <Text style={styles.muted}>{new Date(repair.created_at).toLocaleDateString('ko-KR')}</Text>
@@ -1529,6 +1678,10 @@ function RoomorySession({ account, screen, setScreen }: {
   account: User | null; screen: Screen; setScreen: (screen: Screen) => void;
 }) {
   const ownerId = account?.id ?? null;
+  const role = getAccountRole(account);
+  const [legacyOwner, setLegacyOwner] = useState(false);
+  const isOwner = role === 'owner' || (!role && legacyOwner);
+  const homeLabel = isOwner ? '건물 관리' : '우리 집';
   const [diary, setDiary] = useState<Diary>({ records: [], customFacilities: [] });
   const { records, customFacilities } = diary;
   const catalog = facilityCatalog(customFacilities);
@@ -1555,6 +1708,16 @@ function RoomorySession({ account, screen, setScreen }: {
   }
 
   useEffect(() => { void loadRecords(); }, []);
+
+  const needsOwnerLookup = !role && !!ownerId && screen.name === 'home';
+  useEffect(() => {
+    if (!needsOwnerLookup || !ownerId) return;
+    let live = true;
+    void loadOwnerHistoryDirectory(ownerId).then((buildings) => {
+      if (live) setLegacyOwner(buildings.length > 0);
+    }).catch(() => {});
+    return () => { live = false; };
+  }, [ownerId, needsOwnerLookup]);
 
   useEffect(() => {
     const show = Keyboard.addListener(Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow', () => {
@@ -1641,7 +1804,7 @@ function RoomorySession({ account, screen, setScreen }: {
 
   if (screen.name === 'cloud') {
     return <CloudScreen account={account} diary={diary} onDiary={setDiary}
-      backLabel={tabs.find((tab) => tab.name === screen.from.name)?.label}
+      backLabel={screen.from.name === 'home' ? homeLabel : tabs.find((tab) => tab.name === screen.from.name)?.label}
       onBack={() => setScreen(screen.from)} />;
   }
 
@@ -1738,12 +1901,14 @@ function RoomorySession({ account, screen, setScreen }: {
       <RootHeader keyboardVisible={keyboardVisible} onAccount={() => setScreen({ name: 'cloud', from: screen })} />
       {screen.name === 'management' ? (
         <CloudScreen account={account} diary={diary} onDiary={setDiary} management
-          tabClearance={tabClearance} onBack={() => setScreen({ name: 'home' })} />
+          tabClearance={tabClearance} repairTarget={screen.repairTarget} onBack={() => setScreen({ name: 'home' })} />
       ) : <ScrollView key={personalArchive ? 'personalArchive' : screen.name}
         contentContainerStyle={[styles.content, { paddingBottom: tabClearance }]}>
         {screen.name === 'home' ? (
           <>
-            <PageHeading title="우리 집" large />
+            <PageHeading title={homeLabel} large />
+            {isOwner && ownerId && <OwnerHomeRepairs ownerId={ownerId}
+              onOpen={(repairTarget) => setScreen({ name: 'management', repairTarget })} />}
             <Control darkSurface style={styles.primaryAction}
               onPress={() => setScreen({ name: 'editor', facilityId: 'basin', from: screen })}>
               <View style={styles.actionIcon}><Icon name="add" size={24} color={palette.onDark} /></View>
@@ -1814,7 +1979,7 @@ function RoomorySession({ account, screen, setScreen }: {
           </FacilityArchive>
         )}
       </ScrollView>}
-      {!keyboardVisible && <TabBar selected={screen.name} onTab={(name) => {
+      {!keyboardVisible && <TabBar selected={screen.name} homeLabel={homeLabel} onTab={(name) => {
         if (screen.name !== name || personalArchive) setScreen({ name });
       }} onHeight={setTabHeight} />}
     </View>
