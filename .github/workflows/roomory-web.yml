@@ -39,7 +39,10 @@ jobs:
           app.expo.experiments = { ...app.expo.experiments, baseUrl: '/' + repo };
           writeFileSync('app.json', JSON.stringify(app));
           NODE
-          if [[ "$EXPO_PUBLIC_SUPABASE_URL" == https://* && "$EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY" == sb_publishable_* ]]; then
+          url="${EXPO_PUBLIC_SUPABASE_URL#EXPO_PUBLIC_SUPABASE_URL=}"
+          key="${EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY#EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY=}"
+          if [[ "$url" =~ ^https://[A-Za-z0-9.-]+/?$ && "$key" =~ ^sb_publishable_[A-Za-z0-9_-]+$ ]]; then
+            printf 'EXPO_PUBLIC_SUPABASE_URL=%s\nEXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY=%s\n' "$url" "$key" >> "$GITHUB_ENV"
             echo 'configured=true' >> "$GITHUB_OUTPUT"
           else
             echo 'configured=false' >> "$GITHUB_OUTPUT"
