@@ -583,8 +583,9 @@ function RecordRow({ item, facility, onPress }: { item: Inspection; facility: Fa
   );
 }
 
-function CloudScreen({ account, diary, onDiary, onBack, backLabel, management = false, tabClearance, repairTarget }: {
+function CloudScreen({ account, diary, onDiary, onOpenPersonalArchive, onBack, backLabel, management = false, tabClearance, repairTarget }: {
   account: User | null; diary: Diary; onDiary: (diary: Diary) => void;
+  onOpenPersonalArchive?: () => void;
   onBack: () => void; backLabel?: string; management?: boolean; tabClearance?: number; repairTarget?: RepairTarget;
 }) {
   const { records, customFacilities } = diary;
@@ -729,6 +730,9 @@ function CloudScreen({ account, diary, onDiary, onBack, backLabel, management = 
                   if (restored.deletedFacilityCount) messages.push('백업에 있는 시설 삭제도 반영했어요.');
                   setMessage(messages.join(' ') || '백업을 확인했어요. 복원할 기록이 없어요.');
                 })} />
+              {onOpenPersonalArchive && (records.length > 0 || customFacilities.some((facility) => !facility.deleted)) && (
+                <Button title="개인 점검 기록 보기" secondary disabled={busy} onPress={onOpenPersonalArchive} />
+              )}
               {(guestCounts.records > 0 || guestCounts.facilities > 0) && <Button title="로그인 전 시설·기록 옮기기" secondary disabled={busy}
                 onPress={() => Alert.alert('이 계정으로 시설과 기록을 옮길까요?',
                   '시설 ' + guestCounts.facilities + '개와 기록 ' + guestCounts.records + '건을 ' + (account.email ?? '현재 계정') +
@@ -1804,6 +1808,7 @@ function RoomorySession({ account, screen, setScreen }: {
 
   if (screen.name === 'cloud') {
     return <CloudScreen account={account} diary={diary} onDiary={setDiary}
+      onOpenPersonalArchive={isOwner ? () => setScreen({ name: 'archive', personalArchive: true }) : undefined}
       backLabel={screen.from.name === 'home' ? homeLabel : tabs.find((tab) => tab.name === screen.from.name)?.label}
       onBack={() => setScreen(screen.from)} />;
   }
@@ -1907,49 +1912,53 @@ function RoomorySession({ account, screen, setScreen }: {
         {screen.name === 'home' ? (
           <>
             <PageHeading title={homeLabel} large />
-            {isOwner && ownerId && <OwnerHomeRepairs ownerId={ownerId}
-              onOpen={(repairTarget) => setScreen({ name: 'management', repairTarget })} />}
-            <Control darkSurface style={styles.primaryAction}
-              onPress={() => setScreen({ name: 'editor', facilityId: 'basin', from: screen })}>
-              <View style={styles.actionIcon}><Icon name="add" size={24} color={palette.onDark} /></View>
-              <Text style={styles.primaryActionText}>새 점검 기록</Text>
-              <Icon name="next" size={17} color={palette.onDark} />
-            </Control>
-            <View style={styles.homeSection}>
-              <View style={styles.sectionHeadingRow}>
-                <Text accessibilityRole="header" style={styles.sectionTitle}>시설별 기록</Text>
-                <Button title="시설 추가" secondary onPress={() => setScreen({ name: 'facility', from: screen })} />
-              </View>
-              <View style={styles.tiles}>
-                {homeFacilityIds.map((id) => (
-                  <Control key={id} onPress={() => setScreen({ name: 'archive', facilityId: id })}
-                    style={[styles.tile, id === 'window' && styles.windowTile]}>
-                    <View style={styles.tileHeader}>
-                      <View style={styles.tileIcon}><Icon name={isCustomFacilityId(id) ? 'facility' : id} size={21} /></View>
-                      <Icon name="next" size={14} color={palette.muted} />
-                    </View>
-                    <Text style={styles.muted}>{catalog[id].space}</Text>
-                    <Text style={styles.tileTitle}>{catalog[id].name}</Text>
-                    <Text style={styles.muted}>기록 {records.filter((record) => record.facilityId === id).length}건</Text>
-                  </Control>
-                ))}
-              </View>
-              {facilityIds.length > homeFacilityLimit && (
-                <Control accessibilityLabel={showAllHomeFacilities ? '시설 접기' : '시설 더보기'}
-                  accessibilityState={{ expanded: showAllHomeFacilities }} style={styles.moreFacilities}
-                  onPress={() => setShowAllHomeFacilities((expanded) => !expanded)}>
-                  <Text style={styles.backText}>{showAllHomeFacilities ? '접기' : '더보기'}</Text>
-                  <Icon name={showAllHomeFacilities ? 'collapse' : 'expand'} size={15} />
+            {isOwner && ownerId ? (
+              <OwnerHomeRepairs ownerId={ownerId} onOpen={(repairTarget) => setScreen({ name: 'management', repairTarget })} />
+            ) : (
+              <>
+                <Control darkSurface style={styles.primaryAction}
+                  onPress={() => setScreen({ name: 'editor', facilityId: 'basin', from: screen })}>
+                  <View style={styles.actionIcon}><Icon name="add" size={24} color={palette.onDark} /></View>
+                  <Text style={styles.primaryActionText}>새 점검 기록</Text>
+                  <Icon name="next" size={17} color={palette.onDark} />
                 </Control>
-              )}
-            </View>
-            <View style={styles.homeSection}>
-              <Text accessibilityRole="header" style={styles.sectionTitle}>최근 기록</Text>
-              <View style={styles.panel}>
-                {rows.slice(0, 3).map((item) => <RecordRow key={item.id} item={item} facility={catalog[item.facilityId]} onPress={() => openRecord(item)} />)}
-                {!rows.length && <Text style={styles.muted}>아직 남긴 기록이 없어요.</Text>}
-              </View>
-            </View>
+                <View style={styles.homeSection}>
+                  <View style={styles.sectionHeadingRow}>
+                    <Text accessibilityRole="header" style={styles.sectionTitle}>시설별 기록</Text>
+                    <Button title="시설 추가" secondary onPress={() => setScreen({ name: 'facility', from: screen })} />
+                  </View>
+                  <View style={styles.tiles}>
+                    {homeFacilityIds.map((id) => (
+                      <Control key={id} onPress={() => setScreen({ name: 'archive', facilityId: id })}
+                        style={[styles.tile, id === 'window' && styles.windowTile]}>
+                        <View style={styles.tileHeader}>
+                          <View style={styles.tileIcon}><Icon name={isCustomFacilityId(id) ? 'facility' : id} size={21} /></View>
+                          <Icon name="next" size={14} color={palette.muted} />
+                        </View>
+                        <Text style={styles.muted}>{catalog[id].space}</Text>
+                        <Text style={styles.tileTitle}>{catalog[id].name}</Text>
+                        <Text style={styles.muted}>기록 {records.filter((record) => record.facilityId === id).length}건</Text>
+                      </Control>
+                    ))}
+                  </View>
+                  {facilityIds.length > homeFacilityLimit && (
+                    <Control accessibilityLabel={showAllHomeFacilities ? '시설 접기' : '시설 더보기'}
+                      accessibilityState={{ expanded: showAllHomeFacilities }} style={styles.moreFacilities}
+                      onPress={() => setShowAllHomeFacilities((expanded) => !expanded)}>
+                      <Text style={styles.backText}>{showAllHomeFacilities ? '접기' : '더보기'}</Text>
+                      <Icon name={showAllHomeFacilities ? 'collapse' : 'expand'} size={15} />
+                    </Control>
+                  )}
+                </View>
+                <View style={styles.homeSection}>
+                  <Text accessibilityRole="header" style={styles.sectionTitle}>최근 기록</Text>
+                  <View style={styles.panel}>
+                    {rows.slice(0, 3).map((item) => <RecordRow key={item.id} item={item} facility={catalog[item.facilityId]} onPress={() => openRecord(item)} />)}
+                    {!rows.length && <Text style={styles.muted}>아직 남긴 기록이 없어요.</Text>}
+                  </View>
+                </View>
+              </>
+            )}
           </>
         ) : (
           <FacilityArchive account={account} personal={personalArchive}>
